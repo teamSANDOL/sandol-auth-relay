@@ -172,14 +172,14 @@ def test_all_success_deletes_record_and_sends_expected_requests(
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
-        (httpx.Response(200), ("success", "revoked")),
+        (httpx.Response(200), ("success", "ok")),
         (
             httpx.Response(400, json={"error": "invalid_grant"}),
             ("success", "invalid_grant"),
         ),
         (
             httpx.Response(400, json={"error": "invalid_request"}),
-            ("failed", "invalid_request"),
+            ("retry", "invalid_request"),
         ),
         (
             httpx.Response(400, json={"error": "invalid_client"}),
@@ -197,7 +197,7 @@ def test_classify_apple(response: httpx.Response, expected: tuple[str, str]) -> 
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
-        (httpx.Response(200, json={"id": 1}), ("success", "unlinked")),
+        (httpx.Response(200, json={"id": 1}), ("success", "ok")),
         (httpx.Response(400, json={"code": -101}), ("success", "kakao_-101")),
         (httpx.Response(400, json={"code": -2}), ("failed", "kakao_-2")),
         (httpx.Response(400, json={"code": -103}), ("failed", "kakao_-103")),
@@ -360,11 +360,17 @@ def test_final_failure_is_not_retried(caplog: pytest.LogCaptureFixture) -> None:
     assert providers.requests == []
 
 
-def test_no_identities_deletes_record_without_request() -> None:
+def test_no_identities_deletes_record_without_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     seed([{"provider": "google", "provider_user_id": "g-1"}])
     providers = FakeProviders()
 
-    run(providers)
+    with caplog.at_level(logging.WARNING, logger="sandol-auth-relay-service"):
+        run(providers)
+
+    assert "unsupported provider skipped" in caplog.text
+    assert "provider=google" in caplog.text
 
     assert read_record() is None
     assert providers.requests == []
@@ -487,3 +493,105 @@ def test_response_is_sent_before_followup(monkeypatch: pytest.MonkeyPatch) -> No
     asyncio.run(app(scope, receive, send))
 
     assert events == ["response:202", f"process:{STORE_KEY}"]
+
+
+def test_success_mixed_with_final_failure_keeps_failed_record() -> None:
+    seed([{**APPLE_IDENTITY, "refresh_token": None}, KAKAO_IDENTITY])
+
+    run(FakeProviders())
+
+    record = read_record()
+    assert record["status"] == "failed"
+    assert record["providers"]["apple"]["result"] == "failed"
+    assert record["providers"]["kakao"]["result"] == "success"
+
+
+def test_kakao_not_linked_is_logged_as_already_done(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seed(KAKAO_ONLY)
+    providers = FakeProviders()
+    providers.kakao = httpx.Response(400, json={"code": -101})
+
+    with caplog.at_level(logging.WARNING, logger="sandol-auth-relay-service"):
+        run(providers)
+
+    assert read_record() is None
+    assert (
+        f"treated as already done (key={STORE_KEY}, provider=kakao, code=kakao_-101)"
+        in caplog.text
+    )
+    assert ADMIN_KEY not in caplog.text
+
+
+def test_handler_crash_is_temporary(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def boom(_client: httpx.AsyncClient, _identity: dict[str, Any]) -> Any:
+        raise RuntimeError(APPLE_REFRESH)
+
+    monkeypatch.setitem(followup.HANDLERS, "apple", boom)
+    seed()
+    providers = FakeProviders()
+
+    with caplog.at_level(logging.DEBUG, logger="sandol-auth-relay-service"):
+        run(providers)
+
+    record = read_record()
+    assert record["status"] == "pending"
+    assert record["providers"]["apple"] == {
+        "result": "retry",
+        "attempts": 1,
+        "last_error": "unexpected_error",
+    }
+    assert record["providers"]["kakao"]["result"] == "success"
+    assert "provider handler crashed" in caplog.text
+    assert APPLE_REFRESH not in caplog.text
+
+
+@pytest.mark.parametrize("received_at", [None, "not-a-date", "2026-11-26T03:00:00"])
+def test_unreadable_received_at_ends_as_final_failure(
+    received_at: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    seed(KAKAO_ONLY)
+    with Cache(Config.DELETION_STORE_DIR) as cache:
+        record = cache.get(STORE_KEY)
+        if received_at is None:
+            del record["received_at"]
+        else:
+            record["received_at"] = received_at
+        cache.set(STORE_KEY, record)
+    providers = FakeProviders()
+    providers.kakao = httpx.Response(503, text="down")
+
+    with caplog.at_level(logging.ERROR, logger="sandol-auth-relay-service"):
+        run(providers)
+
+    stored = read_record()
+    assert stored["status"] == "failed"
+    assert stored["providers"]["kakao"]["result"] == "failed"
+    assert "invalid received_at" in caplog.text
+
+
+def test_daily_retry_keeps_running_after_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+
+    async def no_wait(_seconds: float) -> None:
+        return None
+
+    async def flaky_retry() -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("first run fails")
+        # 두 번째 실행까지 왔으면 루프가 살아 있다는 뜻이니 끝낸다
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(followup.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(followup, "retry_pending", flaky_retry)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(followup.run_daily_retry())
+
+    assert len(calls) == 2

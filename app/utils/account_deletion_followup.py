@@ -5,18 +5,21 @@
 
 판정 기준 (README "탈퇴 후속 처리"의 표와 같다)
 - 성공: Apple 200·invalid_grant, 카카오 200·-101 (이미 폐기·해제된 경우 포함)
-- 최종 실패: 다시 해도 안 되는 경우. Apple refresh_token·client_id 없음,
-  invalid_request / 카카오 회원번호 없음, -2, -103
+- 최종 실패: 다시 해도 안 되는 경우. Apple refresh_token·client_id 없음 /
+  카카오 회원번호 없음, -2, -103
 - 일시 오류: 그 밖의 모두. 네트워크 오류, 5xx, 429, 설정 누락·키 오류
-  (invalid_client, -401 등 운영이 고치면 풀리는 것). 매일 재시도하고 받은 지
-  7일이 지나도 일시 오류면 최종 실패로 확정한다.
-- Apple·카카오 외 provider는 처리하지 않는다.
+  (invalid_client, -401 등 운영이 고치면 풀리는 것), Apple invalid_request
+  (우리 코드 문제일 수 있어 7일 안에 고치면 살릴 수 있게), 처리 중 예상 못 한 예외.
+  매일 재시도하고 받은 지 7일이 지나도 일시 오류면 최종 실패로 확정한다.
+  received_at이 없거나 읽을 수 없으면 기한을 알 수 없으므로 바로 최종 실패로 확정한다.
+- Apple·카카오 외 provider는 건너뛰고 WARNING 로그를 남긴다.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -71,22 +74,21 @@ APPLE_ERRORS = frozenset(
 )
 
 
-# 판정 기준(아래 표에 없는 코드는 모두 일시 오류)
-APPLE_OUTCOMES = {
-    "revoked": RESULT_SUCCESS,  # 200: 폐기 성공 또는 이미 무효였던 토큰
-    "invalid_grant": RESULT_SUCCESS,  # 토큰이 이미 무효
-    "invalid_request": RESULT_FAILED,  # 요청 형식 오류, 다시 해도 같음
-}
+# 이미 폐기·해제된 것으로 보고 성공 처리하는 코드. 운영에서 눈에 띄도록 따로 로그를 남긴다
+ALREADY_DONE_CODES = frozenset({"invalid_grant", "kakao_-101"})
 
 
 def classify_apple(response: httpx.Response) -> Outcome:
-    """Apple revoke 응답을 판정한다."""
+    """Apple revoke 응답을 판정한다.
+
+    200(폐기 성공 또는 이미 무효였던 토큰)과 invalid_grant(토큰이 이미 무효)만
+    성공이고, 그 밖의 오류는 모두 일시 오류다.
+    """
     if response.status_code == httpx.codes.OK:
-        code = "revoked"
-    else:
-        error = _json_field(response, "error")
-        code = error if error in APPLE_ERRORS else f"http_{response.status_code}"
-    return APPLE_OUTCOMES.get(code, RESULT_RETRY), code
+        return RESULT_SUCCESS, "ok"
+    error = _json_field(response, "error")
+    code = error if error in APPLE_ERRORS else f"http_{response.status_code}"
+    return (RESULT_SUCCESS if code in ALREADY_DONE_CODES else RESULT_RETRY), code
 
 
 def make_apple_client_secret(client_id: str, now: datetime) -> str:
@@ -150,7 +152,6 @@ async def revoke_apple(client: httpx.AsyncClient, identity: dict[str, Any]) -> O
 KAKAO_UNLINK_URL = "https://kapi.kakao.com/v1/user/unlink"
 # 판정 기준(아래 표에 없는 코드는 모두 일시 오류)
 KAKAO_OUTCOMES = {
-    "unlinked": RESULT_SUCCESS,  # 200
     "kakao_-101": RESULT_SUCCESS,  # 앱에 연결되지 않은 사용자 (이미 해제됨)
     "kakao_-2": RESULT_FAILED,  # 잘못된 파라미터(회원번호 형식 등)
     "kakao_-103": RESULT_FAILED,  # 휴면 또는 없는 카카오계정
@@ -160,7 +161,7 @@ KAKAO_OUTCOMES = {
 def classify_kakao(response: httpx.Response) -> Outcome:
     """카카오 unlink 응답을 판정한다."""
     if response.status_code == httpx.codes.OK:
-        return RESULT_SUCCESS, "unlinked"
+        return RESULT_SUCCESS, "ok"
     error_code = _json_field(response, "code")
     if isinstance(error_code, int):
         code = f"kakao_{error_code}"
@@ -195,6 +196,15 @@ HANDLERS: dict[str, Handler] = {
 }
 
 
+def _http_client(
+    client: httpx.AsyncClient | None,
+) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+    """받은 클라이언트를 그대로 쓰거나, 없으면 새로 만들어 끝나면 닫는다."""
+    if client is not None:
+        return nullcontext(client)
+    return httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
+
+
 async def process_deletion(
     key: str,
     client: httpx.AsyncClient | None = None,
@@ -212,12 +222,8 @@ async def process_deletion(
         return
     _in_progress.add(key)
     try:
-        current = now or datetime.now(timezone.utc)
-        if client is None:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as own_client:
-                await _process(key, own_client, current)
-        else:
-            await _process(key, client, current)
+        async with _http_client(client) as http:
+            await _process(key, http, now or datetime.now(timezone.utc))
     except Exception:
         logger.exception("account_deletion: followup crashed (key=%s)", key)
     finally:
@@ -238,11 +244,12 @@ async def _process(key: str, client: httpx.AsyncClient, now: datetime) -> None:
         # 키 교체·누락 등 운영에서 고치면 풀리는 문제라 일시 오류로 본다
         _finish(key, record, previous, str(e.detail), now)
         return
-    results = await _run_handlers(client, payload, previous)
+    results = await _run_handlers(key, client, payload, previous)
     _finish(key, record, results, None, now)
 
 
 async def _run_handlers(
+    key: str,
     client: httpx.AsyncClient,
     payload: dict[str, Any],
     previous: dict[str, dict[str, Any]],
@@ -254,10 +261,17 @@ async def _run_handlers(
             continue
         provider = str(identity.get("provider", "")).lower()
         handler = HANDLERS.get(provider)
-        last = results.get(provider, {})
-        if handler is None or last.get("result") in (RESULT_SUCCESS, RESULT_FAILED):
+        if handler is None:
+            logger.warning(
+                "account_deletion: unsupported provider skipped (key=%s, provider=%s)",
+                key,
+                provider,
+            )
             continue
-        result, code = await handler(client, identity)
+        last = results.get(provider, {})
+        if last.get("result") in (RESULT_SUCCESS, RESULT_FAILED):
+            continue
+        result, code = await _call_handler(key, provider, handler, client, identity)
         results[provider] = {
             "result": result,
             "attempts": last.get("attempts", 0) + 1,
@@ -274,6 +288,47 @@ async def _run_handlers(
     return results
 
 
+async def _call_handler(
+    key: str,
+    provider: str,
+    handler: Handler,
+    client: httpx.AsyncClient,
+    identity: dict[str, Any],
+) -> Outcome:
+    """핸들러를 부르고, 예상 못 한 예외는 일시 오류로 바꾼다."""
+    try:
+        result, code = await handler(client, identity)
+    except Exception as e:
+        # 예외 메시지·traceback에 토큰이 섞일 수 있어 예외 종류만 남긴다
+        logger.error(
+            "account_deletion: provider handler crashed (key=%s, provider=%s, error=%s)",
+            key,
+            provider,
+            type(e).__name__,
+        )
+        return RESULT_RETRY, "unexpected_error"
+    if code in ALREADY_DONE_CODES:
+        logger.warning(
+            "account_deletion: treated as already done (key=%s, provider=%s, code=%s)",
+            key,
+            provider,
+            code,
+        )
+    return result, code
+
+
+def _retry_window_over(key: str, record: dict[str, Any], now: datetime) -> bool:
+    """받은 지 7일이 지났는지 본다. received_at을 읽을 수 없으면 지난 것으로 본다."""
+    try:
+        received_at = datetime.fromisoformat(record["received_at"])
+        return now - received_at >= RETRY_WINDOW
+    except (KeyError, TypeError, ValueError):
+        logger.error(
+            "account_deletion: invalid received_at, no more retries (key=%s)", key
+        )
+        return True
+
+
 def _finish(
     key: str,
     record: dict[str, Any],
@@ -282,7 +337,7 @@ def _finish(
     now: datetime,
 ) -> None:
     """처리 결과로 레코드 상태를 정하고 저장하거나 지운다."""
-    event_id = record["event_id"]
+    event_id = record.get("event_id")
     waiting = record_error is not None or any(
         r["result"] == RESULT_RETRY for r in results.values()
     )
@@ -297,8 +352,7 @@ def _finish(
         )
         return
 
-    received_at = datetime.fromisoformat(record["received_at"])
-    if waiting and now - received_at >= RETRY_WINDOW:
+    if waiting and _retry_window_over(key, record, now):
         # 받은 지 7일이 지나도 일시 오류면 최종 실패로 확정한다
         results = {
             provider: {**r, "result": RESULT_FAILED}
@@ -321,6 +375,7 @@ def _finish(
     errors = {provider: r["last_error"] for provider, r in results.items()}
     if status == STATUS_FAILED:
         # TODO: 실패 알림 메일 (사용자에게 실패 사실과 직접 연결 해제 방법 안내)
+        # TODO: 최종 실패 레코드 보존 기한(암호문에 이메일·Apple 토큰 포함)
         logger.error(
             "account_deletion: final failure (key=%s, event_id=%s, errors=%s, "
             "last_error=%s)",
@@ -344,18 +399,15 @@ async def retry_pending(
     client: httpx.AsyncClient | None = None, now: datetime | None = None
 ) -> None:
     """최종 실패가 아닌 모든 탈퇴 정보를 다시 처리한다."""
-    if client is None:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as own_client:
-            await retry_pending(own_client, now)
-        return
     with open_store() as cache:
         keys = [
             key
             for key in list(cache.iterkeys())
             if (cache.get(key) or {}).get("status") != STATUS_FAILED
         ]
-    for key in keys:
-        await process_deletion(key, client, now)
+    async with _http_client(client) as http:
+        for key in keys:
+            await process_deletion(key, http, now)
     logger.info("account_deletion: daily retry done (count=%s)", len(keys))
 
 
