@@ -287,10 +287,14 @@ def _finish(
         r["result"] == RESULT_RETRY for r in results.values()
     )
     if not waiting and all(r["result"] == RESULT_SUCCESS for r in results.values()):
-        updated = {**record, "providers": results, "last_error": None, "status": "done"}
+        # 모든 provider가 끝났거나 처리할 연동이 없으면 탈퇴 정보를 지운다
         with open_store() as cache:
-            cache.set(key, updated)
-        logger.info("account_deletion: completed (key=%s, event_id=%s)", key, event_id)
+            cache.delete(key)
+        logger.info(
+            "account_deletion: completed and deleted (key=%s, event_id=%s)",
+            key,
+            event_id,
+        )
         return
 
     received_at = datetime.fromisoformat(record["received_at"])
