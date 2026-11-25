@@ -128,8 +128,45 @@ async def revoke_apple(client: httpx.AsyncClient, identity: dict[str, Any]) -> O
     return RESULT_RETRY, code
 
 
+KAKAO_UNLINK_URL = "https://kapi.kakao.com/v1/user/unlink"
+# -101: 앱에 연결되지 않은 사용자 (이미 해제됨)
+KAKAO_ALREADY_UNLINKED = frozenset({-101})
+# -2: 잘못된 파라미터(회원번호 형식 등), -103: 휴면 또는 없는 카카오계정
+KAKAO_FINAL_ERRORS = frozenset({-2, -103})
+
+
+async def unlink_kakao(client: httpx.AsyncClient, identity: dict[str, Any]) -> Outcome:
+    """어드민 키로 카카오 연결을 끊고 판정 결과를 돌려준다."""
+    target_id = identity.get("provider_user_id")
+    if not target_id:
+        return RESULT_FAILED, "missing_provider_user_id"
+    if not Config.KAKAO_LOGIN_ADMIN_KEY:
+        return RESULT_RETRY, "kakao_not_configured"
+
+    try:
+        response = await client.post(
+            KAKAO_UNLINK_URL,
+            headers={"Authorization": f"KakaoAK {Config.KAKAO_LOGIN_ADMIN_KEY}"},
+            data={"target_id_type": "user_id", "target_id": str(target_id)},
+        )
+    except httpx.HTTPError:
+        return RESULT_RETRY, "network_error"
+
+    if response.status_code == httpx.codes.OK:
+        return RESULT_SUCCESS, "unlinked"
+    code = _json_field(response, "code")
+    if not isinstance(code, int):
+        return RESULT_RETRY, f"http_{response.status_code}"
+    if code in KAKAO_ALREADY_UNLINKED:
+        return RESULT_SUCCESS, f"kakao_{code}"
+    if code in KAKAO_FINAL_ERRORS:
+        return RESULT_FAILED, f"kakao_{code}"
+    return RESULT_RETRY, f"kakao_{code}"
+
+
 HANDLERS: dict[str, Handler] = {
     "apple": revoke_apple,
+    "kakao": unlink_kakao,
 }
 
 
