@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -333,3 +334,41 @@ def _finish(
             errors,
             record_error,
         )
+
+
+async def retry_pending(
+    client: httpx.AsyncClient | None = None, now: datetime | None = None
+) -> None:
+    """최종 실패가 아닌 모든 탈퇴 정보를 다시 처리한다."""
+    if client is None:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as own_client:
+            await retry_pending(own_client, now)
+        return
+    with open_store() as cache:
+        keys = [
+            key
+            for key in list(cache.iterkeys())
+            if (cache.get(key) or {}).get("status") != STATUS_FAILED
+        ]
+    for key in keys:
+        await process_deletion(key, client, now)
+    logger.info("account_deletion: daily retry done (count=%s)", len(keys))
+
+
+def seconds_until_next_run(now: datetime) -> float:
+    """다음 재시도 시각(매일 01:00 KST)까지 남은 초를 돌려준다."""
+    local = now.astimezone(KST)
+    target = local.replace(hour=RETRY_HOUR_KST, minute=0, second=0, microsecond=0)
+    if target <= local:
+        target += timedelta(days=1)
+    return (target - local).total_seconds()
+
+
+async def run_daily_retry() -> None:
+    """앱이 떠 있는 동안 매일 01:00 KST에 미완료 건을 재시도한다."""
+    while True:
+        await asyncio.sleep(seconds_until_next_run(datetime.now(timezone.utc)))
+        try:
+            await retry_pending()
+        except Exception:
+            logger.exception("account_deletion: daily retry crashed")

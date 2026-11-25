@@ -1,6 +1,7 @@
 """Sandol의 메인 애플리케이션 파일입니다."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import traceback
 
 from fastapi import FastAPI, Request
@@ -9,6 +10,7 @@ import uvicorn
 from app.routers import auth_relay_router, webhook_router
 from app.routers import account_deletion_router
 from app.config import logger
+from app.utils.account_deletion_followup import run_daily_retry
 from app.utils.clients import client_registry_init
 
 
@@ -18,8 +20,14 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 서비스 시작:")
     client_registry = client_registry_init()
     client_registry.validate()
+    # 회원 탈퇴 후속 처리: 매일 01:00 KST에 미완료 건 재시도
+    retry_task = asyncio.create_task(run_daily_retry())
 
     yield  # FastAPI가 실행 중인 동안 유지됨
+
+    retry_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await retry_task
 
     # 애플리케이션 종료 시 로그 출력
     logger.info("🛑 서비스 종료:")
