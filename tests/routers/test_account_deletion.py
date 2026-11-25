@@ -61,11 +61,17 @@ def read_stored(store_dir: Path, key: str = STORE_KEY) -> dict[str, object] | No
         return cache.get(key)
 
 
+async def skip_followup(_key: str) -> None:
+    return None
+
+
 @pytest.fixture
 def store_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(Config, "SANDOL_DELETION_KEY", b64(KEY))
     monkeypatch.setattr(Config, "SANDOL_DELETION_KEY_ID", "v1")
     monkeypatch.setattr(Config, "DELETION_STORE_DIR", str(tmp_path))
+    # 후속 처리는 tests/utils/test_account_deletion_followup.py에서 따로 본다
+    monkeypatch.setattr(account_deletion_router, "process_deletion", skip_followup)
     return tmp_path
 
 

@@ -39,6 +39,7 @@ Auth-Relay 연동 이후의 MSA 인증 전파/JWKS 정책 문서는 `tuk_sandol_
   - [챗봇 서버 토큰 관리 가이드](#챗봇-서버-토큰-관리-가이드)
   - [토큰 서명 및 검증](#토큰-서명-및-검증)
   - [탈퇴 정보 저장소](#탈퇴-정보-저장소)
+  - [탈퇴 후속 처리](#탈퇴-후속-처리)
   - [세션 스토리지](#세션-스토리지)
   - [개발 가이드](#개발-가이드)
   - [트러블슈팅](#트러블슈팅)
@@ -162,6 +163,10 @@ docker-compose.yml       # 로컬 테스트용
 | `SANDOL_DELETION_KEY_ID`       | 탈퇴 정보 키 ID (Keycloak과 같은 값)     | `v1`                            |
 | `SANDOL_DELETION_KEY`          | 탈퇴 정보 AES-256 키, 32바이트 Base64 (Keycloak과 같은 값) | `""` (없으면 503) |
 | `DELETION_STORE_DIR`           | 탈퇴 정보 저장 위치                     | `.cache/deletions`              |
+| `APPLE_TEAM_ID`                | 탈퇴 시 Apple 토큰 폐기: Apple Developer Team ID | `""` (없으면 일시 오류) |
+| `APPLE_KEY_ID`                 | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 키 ID | `""` (없으면 일시 오류) |
+| `APPLE_PRIVATE_KEY_PATH`       | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 개인키(.p8) 파일 경로 | `""` (없으면 일시 오류) |
+| `KAKAO_LOGIN_ADMIN_KEY`        | 탈퇴 시 카카오 연결 해제: Keycloak 카카오 로그인(IdP) 앱의 어드민 키 | `""` (없으면 일시 오류) |
 | `DEBUG`                        | `true`일 경우 DEBUG 로그 출력            | `false`                         |
 | `SESSION_CACHE_DIR`            | diskcache 저장 위치                   | `.cache/sessions`               |
 
@@ -251,7 +256,7 @@ docker compose up --build
 
 - Keycloak(user-deletion 확장)이 계정 삭제 직전에 내부망으로 호출합니다. 운영 주소는 `http://auth-relay:8000/relay/internal/account-deletions`입니다.
 - 본문은 AES-256-GCM 암호문이며 `{"kid": "v1", "iv": "<base64>", "ciphertext": "<base64>"}` 형식입니다.
-- 검증과 저장까지만 수행합니다. Apple 토큰 폐기, 카카오 연결 해제 등 후속 처리는 아직 구현되어 있지 않습니다.
+- 검증과 저장 후 `202`로 바로 응답하고, 후속 처리(Apple 토큰 폐기, 카카오 연결 해제)는 응답을 보낸 뒤 백그라운드에서 시작합니다. 자세한 내용은 [탈퇴 후속 처리](#탈퇴-후속-처리)를 보세요.
 
 | 상황 | 응답 |
 | --- | --- |
@@ -312,6 +317,28 @@ docker compose up --build
 - 위치는 `DELETION_STORE_DIR`(기본 `.cache/deletions`)이며, `diskcache.Cache` 기반으로 만료와 자동 삭제가 없습니다.
 - 키는 `{realm}:{user_id}`이고, 이미 있으면 덮어쓰지 않습니다.
 - 받은 암호문 그대로와 찾기용 메타데이터(`event_id`, `realm`, `user_id`, `received_at`)만 저장합니다. 이메일과 refresh token은 평문으로 남지 않습니다.
+- 후속 처리 결과로 `status`(`pending`/`failed`), `providers`(provider별 `result`·`attempts`·`last_error`), `last_error`(복호화 실패 등)가 더해집니다. 오류 코드만 남기고 토큰·키·응답 본문은 남기지 않습니다.
+- 모든 provider가 성공하면(처리할 연동이 없을 때 포함) 레코드를 지우고, 최종 실패한 레코드는 남깁니다.
+- 컨테이너를 다시 만들어도 남도록 `DELETION_STORE_DIR`을 볼륨에 두어야 합니다.
+
+---
+
+## 탈퇴 후속 처리
+
+구현은 `app/utils/account_deletion_followup.py`입니다.
+
+- **실행 시점**: 수신 저장 직후 1차 시도(응답 후 백그라운드), 이후 앱이 떠 있는 동안 매일 01:00(KST)에 `pending` 건을 재시도합니다. 받은 지(`received_at`) 7일이 지나도 일시 오류면 최종 실패로 확정합니다.
+- **대상**: identities 중 `apple`, `kakao`만 처리합니다. 이미 성공했거나 최종 실패한 provider는 다시 부르지 않습니다.
+- **동시 처리 방지**: 같은 키는 한 번에 하나만 처리합니다. uvicorn 단일 프로세스를 전제로 한 메모리 잠금입니다.
+- **Apple**: `POST https://appleid.apple.com/auth/revoke` (`client_id`, `client_secret`, `token=refresh_token`, `token_type_hint=refresh_token`). `client_secret`은 ES256 JWT(`kid`=`APPLE_KEY_ID`, `iss`=`APPLE_TEAM_ID`, `aud`=`https://appleid.apple.com`, `sub`=`client_id`, 5분 유효)입니다.
+- **카카오**: `POST https://kapi.kakao.com/v1/user/unlink`, `Authorization: KakaoAK {KAKAO_LOGIN_ADMIN_KEY}`, `target_id_type=user_id`, `target_id=회원번호`.
+- **최종 실패**: 레코드를 남기고 ERROR 로그를 씁니다. 사용자 알림 메일은 아직 없습니다(코드의 TODO).
+
+| Provider | 성공 (이미 폐기·해제 포함) | 최종 실패 (즉시) | 일시 오류 (매일 재시도, 7일 뒤 최종 실패) |
+| --- | --- | --- | --- |
+| Apple | `200`, `invalid_grant` | `refresh_token`·`client_id` 없음, `invalid_request` | 네트워크 오류, `invalid_client` 등 그 밖의 오류, 429, 5xx, Apple 설정 누락·키 파일 오류 |
+| 카카오 | `200`, `-101`(앱에 연결되지 않은 사용자) | 회원번호 없음, `-2`(잘못된 파라미터), `-103`(휴면·없는 계정) | 네트워크 오류, `-401`(어드민 키 오류) 등 그 밖의 코드, 5xx, `KAKAO_LOGIN_ADMIN_KEY` 없음 |
+| 공통 | — | — | 저장된 암호문 복호화 실패(`SANDOL_DELETION_KEY` 교체·누락) |
 
 ---
 
