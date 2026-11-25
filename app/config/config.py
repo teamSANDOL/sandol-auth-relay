@@ -77,6 +77,12 @@ class Config:
     DELETION_STORE_DIR: str = os.getenv(
         "DELETION_STORE_DIR", ""
     ).strip() or os.path.join(SERVICE_DIR, ".cache", "deletions")
+    # 회원 탈퇴 후속 처리: Apple 토큰 폐기용 Sign in with Apple 키(.p8 파일 경로)
+    APPLE_TEAM_ID: str = os.getenv("APPLE_TEAM_ID", "").strip()
+    APPLE_KEY_ID: str = os.getenv("APPLE_KEY_ID", "").strip()
+    APPLE_PRIVATE_KEY_PATH: str = os.getenv("APPLE_PRIVATE_KEY_PATH", "").strip()
+    # 카카오 연결 해제용: Keycloak 카카오 로그인(IdP) 앱의 어드민 키
+    KAKAO_LOGIN_ADMIN_KEY: str = os.getenv("KAKAO_LOGIN_ADMIN_KEY", "").strip()
 
     class HttpStatus:
         """Enum: HTTP 상태 코드를 정의한다.

@@ -1,0 +1,188 @@
+"""회원 탈퇴 후속 처리(Apple 토큰 폐기, 카카오 연결 해제)를 담당하는 모듈입니다.
+
+저장된 암호문을 풀어 provider별로 처리하고, 결과(성공/일시 오류/최종 실패)를
+레코드에 남긴다. 평문 이메일·토큰은 저장하거나 로그에 남기지 않는다.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import HTTPException
+import httpx
+
+from app.config import logger
+from app.utils.account_deletion import decrypt_payload, load_key, open_store
+
+RESULT_SUCCESS = "success"
+RESULT_RETRY = "retry"
+RESULT_FAILED = "failed"
+STATUS_PENDING = "pending"
+STATUS_FAILED = "failed"
+
+RETRY_WINDOW = timedelta(days=7)
+KST = timezone(timedelta(hours=9))
+RETRY_HOUR_KST = 1
+HTTP_TIMEOUT_SECONDS = 10.0
+
+Outcome = tuple[str, str]
+Handler = Callable[[httpx.AsyncClient, dict[str, Any]], Awaitable[Outcome]]
+
+# 같은 건을 동시에 처리하지 않도록 처리 중인 키를 둔다 (uvicorn 단일 프로세스 전제)
+# TODO: 워커를 여러 개 띄우면 프로세스 간 잠금이 필요하다
+_in_progress: set[str] = set()
+
+
+def _json_field(response: httpx.Response, name: str) -> Any:
+    """JSON 응답 본문에서 필드 하나를 꺼낸다. JSON이 아니면 None이다."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get(name) if isinstance(body, dict) else None
+
+
+HANDLERS: dict[str, Handler] = {}
+
+
+async def process_deletion(
+    key: str,
+    client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
+) -> None:
+    """저장된 탈퇴 정보 한 건을 처리한다. 예외를 밖으로 내보내지 않는다.
+
+    Args:
+        key: 저장소 키 `{realm}:{user_id}`.
+        client: 외부 호출에 쓸 HTTP 클라이언트. 없으면 새로 만든다.
+        now: 판정 기준 시각. 없으면 현재 시각.
+    """
+    if key in _in_progress:
+        logger.info("account_deletion: already in progress (key=%s)", key)
+        return
+    _in_progress.add(key)
+    try:
+        current = now or datetime.now(timezone.utc)
+        if client is None:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as own_client:
+                await _process(key, own_client, current)
+        else:
+            await _process(key, client, current)
+    except Exception:
+        logger.exception("account_deletion: followup crashed (key=%s)", key)
+    finally:
+        _in_progress.discard(key)
+
+
+async def _process(key: str, client: httpx.AsyncClient, now: datetime) -> None:
+    """레코드를 읽어 provider별로 처리하고 결과를 저장한다."""
+    with open_store() as cache:
+        record = cache.get(key)
+    if record is None or record.get("status") == STATUS_FAILED:
+        return
+
+    previous = record.get("providers", {})
+    try:
+        payload = decrypt_payload(load_key(), record["envelope"])
+    except HTTPException as e:
+        # 키 교체·누락 등 운영에서 고치면 풀리는 문제라 일시 오류로 본다
+        _finish(key, record, previous, str(e.detail), now)
+        return
+    results = await _run_handlers(client, payload, previous)
+    _finish(key, record, results, None, now)
+
+
+async def _run_handlers(
+    client: httpx.AsyncClient,
+    payload: dict[str, Any],
+    previous: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """끝나지 않은 provider만 다시 시도하고 provider별 결과를 돌려준다."""
+    results = dict(previous)
+    for identity in payload.get("identities") or []:
+        if not isinstance(identity, dict):
+            continue
+        provider = str(identity.get("provider", "")).lower()
+        handler = HANDLERS.get(provider)
+        last = results.get(provider, {})
+        if handler is None or last.get("result") in (RESULT_SUCCESS, RESULT_FAILED):
+            continue
+        result, code = await handler(client, identity)
+        results[provider] = {
+            "result": result,
+            "attempts": last.get("attempts", 0) + 1,
+            "last_error": None if result == RESULT_SUCCESS else code,
+        }
+        logger.info(
+            "account_deletion: provider processed "
+            "(event_id=%s, provider=%s, result=%s, code=%s)",
+            payload["event_id"],
+            provider,
+            result,
+            code,
+        )
+    return results
+
+
+def _finish(
+    key: str,
+    record: dict[str, Any],
+    results: dict[str, dict[str, Any]],
+    record_error: str | None,
+    now: datetime,
+) -> None:
+    """처리 결과로 레코드 상태를 정하고 저장하거나 지운다."""
+    event_id = record["event_id"]
+    waiting = record_error is not None or any(
+        r["result"] == RESULT_RETRY for r in results.values()
+    )
+    if not waiting and all(r["result"] == RESULT_SUCCESS for r in results.values()):
+        updated = {**record, "providers": results, "last_error": None, "status": "done"}
+        with open_store() as cache:
+            cache.set(key, updated)
+        logger.info("account_deletion: completed (key=%s, event_id=%s)", key, event_id)
+        return
+
+    received_at = datetime.fromisoformat(record["received_at"])
+    if waiting and now - received_at >= RETRY_WINDOW:
+        # 받은 지 7일이 지나도 일시 오류면 최종 실패로 확정한다
+        results = {
+            provider: {**r, "result": RESULT_FAILED}
+            if r["result"] == RESULT_RETRY
+            else r
+            for provider, r in results.items()
+        }
+        waiting = False
+
+    status = STATUS_PENDING if waiting else STATUS_FAILED
+    updated = {
+        **record,
+        "providers": results,
+        "last_error": record_error,
+        "status": status,
+    }
+    with open_store() as cache:
+        cache.set(key, updated)
+
+    errors = {provider: r["last_error"] for provider, r in results.items()}
+    if status == STATUS_FAILED:
+        # TODO: 실패 알림 메일 (사용자에게 실패 사실과 직접 연결 해제 방법 안내)
+        logger.error(
+            "account_deletion: final failure (key=%s, event_id=%s, errors=%s, "
+            "last_error=%s)",
+            key,
+            event_id,
+            errors,
+            record_error,
+        )
+    else:
+        logger.info(
+            "account_deletion: will retry (key=%s, event_id=%s, errors=%s, "
+            "last_error=%s)",
+            key,
+            event_id,
+            errors,
+            record_error,
+        )

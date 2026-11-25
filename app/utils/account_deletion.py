@@ -85,6 +85,24 @@ def decrypt_payload(key: bytes, envelope: dict[str, str]) -> dict[str, Any]:
     return payload
 
 
+def store_key(realm: str, user_id: str) -> str:
+    """저장소 키 `{realm}:{user_id}`를 만든다."""
+    return f"{realm}:{user_id}"
+
+
+def open_store() -> Cache:
+    """탈퇴 정보 저장소를 연다.
+
+    eviction_policy: 용량이 차도 자동 삭제 안 함,
+    sqlite_synchronous: 정전에도 남도록 디스크에 바로 기록.
+    """
+    return Cache(
+        Config.DELETION_STORE_DIR,
+        eviction_policy="none",
+        sqlite_synchronous=SQLITE_SYNCHRONOUS_FULL,
+    )
+
+
 def save_deletion(envelope: dict[str, str], payload: dict[str, Any]) -> bool:
     """암호문과 찾기용 메타데이터를 저장한다. 이미 있으면 그대로 두고 False를 돌려준다."""
     record = {
@@ -94,10 +112,5 @@ def save_deletion(envelope: dict[str, str], payload: dict[str, Any]) -> bool:
         "received_at": datetime.now(timezone.utc).isoformat(),
         "envelope": envelope,
     }
-    # eviction_policy: 용량이 차도 자동 삭제 안 함, sqlite_synchronous: 정전에도 남도록 디스크에 바로 기록
-    with Cache(
-        Config.DELETION_STORE_DIR,
-        eviction_policy="none",
-        sqlite_synchronous=SQLITE_SYNCHRONOUS_FULL,
-    ) as cache:
-        return cache.add(f"{payload['realm']}:{payload['user_id']}", record)
+    with open_store() as cache:
+        return cache.add(store_key(payload["realm"], payload["user_id"]), record)
