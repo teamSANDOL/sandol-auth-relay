@@ -12,8 +12,9 @@ from typing import Any
 
 from fastapi import HTTPException
 import httpx
+import jwt
 
-from app.config import logger
+from app.config import Config, logger
 from app.utils.account_deletion import decrypt_payload, load_key, open_store
 
 RESULT_SUCCESS = "success"
@@ -44,7 +45,92 @@ def _json_field(response: httpx.Response, name: str) -> Any:
     return body.get(name) if isinstance(body, dict) else None
 
 
-HANDLERS: dict[str, Handler] = {}
+APPLE_REVOKE_URL = "https://appleid.apple.com/auth/revoke"
+APPLE_AUDIENCE = "https://appleid.apple.com"
+APPLE_SECRET_TTL_SECONDS = 300
+# ErrorResponse.error 허용 값. 그 밖의 값은 로그에 남기지 않고 http_{상태}로 바꾼다
+APPLE_ERRORS = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    }
+)
+
+
+def make_apple_client_secret(client_id: str, now: datetime) -> str:
+    """Apple revoke 요청용 client_secret(ES256 JWT)을 만든다.
+
+    Args:
+        client_id: 폐기할 토큰을 발급받은 App ID 또는 Services ID.
+        now: 발급 시각.
+
+    Returns:
+        서명된 JWT 문자열.
+    """
+    with open(Config.APPLE_PRIVATE_KEY_PATH, encoding="utf-8") as key_file:
+        private_key = key_file.read()
+    issued_at = int(now.timestamp())
+    claims = {
+        "iss": Config.APPLE_TEAM_ID,
+        "iat": issued_at,
+        "exp": issued_at + APPLE_SECRET_TTL_SECONDS,
+        "aud": APPLE_AUDIENCE,
+        "sub": client_id,
+    }
+    return jwt.encode(
+        claims, private_key, algorithm="ES256", headers={"kid": Config.APPLE_KEY_ID}
+    )
+
+
+async def revoke_apple(client: httpx.AsyncClient, identity: dict[str, Any]) -> Outcome:
+    """Apple refresh token을 폐기하고 판정 결과를 돌려준다."""
+    refresh_token = identity.get("refresh_token")
+    client_id = identity.get("client_id")
+    if not refresh_token:
+        return RESULT_FAILED, "missing_refresh_token"
+    if not client_id:
+        return RESULT_FAILED, "missing_client_id"
+    if not (
+        Config.APPLE_TEAM_ID and Config.APPLE_KEY_ID and Config.APPLE_PRIVATE_KEY_PATH
+    ):
+        return RESULT_RETRY, "apple_not_configured"
+    try:
+        client_secret = make_apple_client_secret(client_id, datetime.now(timezone.utc))
+    except (OSError, ValueError, jwt.PyJWTError):
+        return RESULT_RETRY, "apple_key_invalid"
+
+    try:
+        response = await client.post(
+            APPLE_REVOKE_URL,
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "token": refresh_token,
+                "token_type_hint": "refresh_token",
+            },
+        )
+    except httpx.HTTPError:
+        return RESULT_RETRY, "network_error"
+
+    # 200은 폐기 성공 또는 이미 무효였던 토큰이다
+    if response.status_code == httpx.codes.OK:
+        return RESULT_SUCCESS, "revoked"
+    error = _json_field(response, "error")
+    code = error if error in APPLE_ERRORS else f"http_{response.status_code}"
+    if code == "invalid_grant":
+        return RESULT_SUCCESS, code
+    if code == "invalid_request":
+        return RESULT_FAILED, code
+    return RESULT_RETRY, code
+
+
+HANDLERS: dict[str, Handler] = {
+    "apple": revoke_apple,
+}
 
 
 async def process_deletion(
