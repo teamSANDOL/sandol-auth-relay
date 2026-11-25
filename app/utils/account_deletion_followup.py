@@ -2,6 +2,15 @@
 
 저장된 암호문을 풀어 provider별로 처리하고, 결과(성공/일시 오류/최종 실패)를
 레코드에 남긴다. 평문 이메일·토큰은 저장하거나 로그에 남기지 않는다.
+
+판정 기준 (README "탈퇴 후속 처리"의 표와 같다)
+- 성공: Apple 200·invalid_grant, 카카오 200·-101 (이미 폐기·해제된 경우 포함)
+- 최종 실패: 다시 해도 안 되는 경우. Apple refresh_token·client_id 없음,
+  invalid_request / 카카오 회원번호 없음, -2, -103
+- 일시 오류: 그 밖의 모두. 네트워크 오류, 5xx, 429, 설정 누락·키 오류
+  (invalid_client, -401 등 운영이 고치면 풀리는 것). 매일 재시도하고 받은 지
+  7일이 지나도 일시 오류면 최종 실패로 확정한다.
+- Apple·카카오 외 provider는 처리하지 않는다.
 """
 
 from __future__ import annotations
@@ -61,6 +70,24 @@ APPLE_ERRORS = frozenset(
 )
 
 
+# 판정 기준(아래 표에 없는 코드는 모두 일시 오류)
+APPLE_OUTCOMES = {
+    "revoked": RESULT_SUCCESS,  # 200: 폐기 성공 또는 이미 무효였던 토큰
+    "invalid_grant": RESULT_SUCCESS,  # 토큰이 이미 무효
+    "invalid_request": RESULT_FAILED,  # 요청 형식 오류, 다시 해도 같음
+}
+
+
+def classify_apple(response: httpx.Response) -> Outcome:
+    """Apple revoke 응답을 판정한다."""
+    if response.status_code == httpx.codes.OK:
+        code = "revoked"
+    else:
+        error = _json_field(response, "error")
+        code = error if error in APPLE_ERRORS else f"http_{response.status_code}"
+    return APPLE_OUTCOMES.get(code, RESULT_RETRY), code
+
+
 def make_apple_client_secret(client_id: str, now: datetime) -> str:
     """Apple revoke 요청용 client_secret(ES256 JWT)을 만든다.
 
@@ -116,23 +143,29 @@ async def revoke_apple(client: httpx.AsyncClient, identity: dict[str, Any]) -> O
     except httpx.HTTPError:
         return RESULT_RETRY, "network_error"
 
-    # 200은 폐기 성공 또는 이미 무효였던 토큰이다
-    if response.status_code == httpx.codes.OK:
-        return RESULT_SUCCESS, "revoked"
-    error = _json_field(response, "error")
-    code = error if error in APPLE_ERRORS else f"http_{response.status_code}"
-    if code == "invalid_grant":
-        return RESULT_SUCCESS, code
-    if code == "invalid_request":
-        return RESULT_FAILED, code
-    return RESULT_RETRY, code
+    return classify_apple(response)
 
 
 KAKAO_UNLINK_URL = "https://kapi.kakao.com/v1/user/unlink"
-# -101: 앱에 연결되지 않은 사용자 (이미 해제됨)
-KAKAO_ALREADY_UNLINKED = frozenset({-101})
-# -2: 잘못된 파라미터(회원번호 형식 등), -103: 휴면 또는 없는 카카오계정
-KAKAO_FINAL_ERRORS = frozenset({-2, -103})
+# 판정 기준(아래 표에 없는 코드는 모두 일시 오류)
+KAKAO_OUTCOMES = {
+    "unlinked": RESULT_SUCCESS,  # 200
+    "kakao_-101": RESULT_SUCCESS,  # 앱에 연결되지 않은 사용자 (이미 해제됨)
+    "kakao_-2": RESULT_FAILED,  # 잘못된 파라미터(회원번호 형식 등)
+    "kakao_-103": RESULT_FAILED,  # 휴면 또는 없는 카카오계정
+}
+
+
+def classify_kakao(response: httpx.Response) -> Outcome:
+    """카카오 unlink 응답을 판정한다."""
+    if response.status_code == httpx.codes.OK:
+        return RESULT_SUCCESS, "unlinked"
+    error_code = _json_field(response, "code")
+    if isinstance(error_code, int):
+        code = f"kakao_{error_code}"
+    else:
+        code = f"http_{response.status_code}"
+    return KAKAO_OUTCOMES.get(code, RESULT_RETRY), code
 
 
 async def unlink_kakao(client: httpx.AsyncClient, identity: dict[str, Any]) -> Outcome:
@@ -152,16 +185,7 @@ async def unlink_kakao(client: httpx.AsyncClient, identity: dict[str, Any]) -> O
     except httpx.HTTPError:
         return RESULT_RETRY, "network_error"
 
-    if response.status_code == httpx.codes.OK:
-        return RESULT_SUCCESS, "unlinked"
-    code = _json_field(response, "code")
-    if not isinstance(code, int):
-        return RESULT_RETRY, f"http_{response.status_code}"
-    if code in KAKAO_ALREADY_UNLINKED:
-        return RESULT_SUCCESS, f"kakao_{code}"
-    if code in KAKAO_FINAL_ERRORS:
-        return RESULT_FAILED, f"kakao_{code}"
-    return RESULT_RETRY, f"kakao_{code}"
+    return classify_kakao(response)
 
 
 HANDLERS: dict[str, Handler] = {
