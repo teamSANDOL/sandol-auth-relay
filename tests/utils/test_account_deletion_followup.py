@@ -133,7 +133,7 @@ def configured(
     monkeypatch.setattr(
         Config, "APPLE_PRIVATE_KEY_PATH", str(tmp_path / "AuthKey_TEST.p8")
     )
-    monkeypatch.setattr(Config, "KAKAO_LOGIN_ADMIN_KEY", ADMIN_KEY)
+    monkeypatch.setattr(Config, "KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY", ADMIN_KEY)
 
 
 def test_all_success_deletes_record_and_sends_expected_requests(
@@ -279,7 +279,7 @@ def test_temporary_error_keeps_pending_and_retries_only_unfinished() -> None:
 @pytest.mark.parametrize(
     ("setting", "provider", "code"),
     [
-        ("KAKAO_LOGIN_ADMIN_KEY", "kakao", "kakao_not_configured"),
+        ("KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY", "kakao", "kakao_not_configured"),
         ("APPLE_TEAM_ID", "apple", "apple_not_configured"),
     ],
 )

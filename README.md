@@ -157,7 +157,7 @@ docker-compose.yml       # 로컬 테스트용
 | `JWT_SECRET`                   | LIT 서명용 HS256 키                   | `dev-secret-please-change`      |
 | `RELAY_TO_CHATBOT_HMAC_SECRET` | 챗봇 서버로 전달 시 HMAC 서명용 시크릿          | `dev-hmac-secret-please-change` |
 | `KAKAO_BOT_APP_ID`             | 카카오 연결 해제 웹훅 app_id 검증 값             | `""`                            |
-| `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY` | 카카오 연결 해제 웹훅 대표 어드민 키          | `""`                            |
+| `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY` | 카카오 앱 대표 어드민 키(웹훅 검증·연결 해제 공용) | `""`                            |
 | `KAKAO_WEBHOOK_ALLOWED_ADMIN_KEYS` | 허용할 카카오 어드민 키 목록(콤마 구분)       | `""`                            |
 | `STATE_TTL_SECONDS`            | state/nonce/code_verifier TTL (초) | `600`                           |
 | `SANDOL_DELETION_KEY_ID`       | 탈퇴 정보 키 ID (Keycloak과 같은 값)     | `v1`                            |
@@ -166,7 +166,6 @@ docker-compose.yml       # 로컬 테스트용
 | `APPLE_TEAM_ID`                | 탈퇴 시 Apple 토큰 폐기: Apple Developer Team ID | `""` (없으면 일시 오류) |
 | `APPLE_KEY_ID`                 | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 키 ID | `""` (없으면 일시 오류) |
 | `APPLE_PRIVATE_KEY_PATH`       | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 개인키(.p8) 파일 경로 | `""` (없으면 일시 오류) |
-| `KAKAO_LOGIN_ADMIN_KEY`        | 탈퇴 시 카카오 연결 해제: Keycloak 카카오 로그인(IdP) 앱의 어드민 키 | `""` (없으면 일시 오류) |
 | `DEBUG`                        | `true`일 경우 DEBUG 로그 출력            | `false`                         |
 | `SESSION_CACHE_DIR`            | diskcache 저장 위치                   | `.cache/sessions`               |
 
@@ -331,14 +330,14 @@ docker compose up --build
 - **대상**: identities 중 `apple`, `kakao`만 처리합니다. 이미 성공했거나 최종 실패한 provider는 다시 부르지 않습니다.
 - **동시 처리 방지**: 같은 키는 한 번에 하나만 처리합니다. uvicorn 단일 프로세스를 전제로 한 메모리 잠금입니다.
 - **Apple**: `POST https://appleid.apple.com/auth/revoke` (`client_id`, `client_secret`, `token=refresh_token`, `token_type_hint=refresh_token`). `client_secret`은 ES256 JWT(`kid`=`APPLE_KEY_ID`, `iss`=`APPLE_TEAM_ID`, `aud`=`https://appleid.apple.com`, `sub`=`client_id`, 5분 유효)입니다.
-- **카카오**: `POST https://kapi.kakao.com/v1/user/unlink`, `Authorization: KakaoAK {KAKAO_LOGIN_ADMIN_KEY}`, `target_id_type=user_id`, `target_id=회원번호`.
+- **카카오**: `POST https://kapi.kakao.com/v1/user/unlink`, `Authorization: KakaoAK {KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY}`, `target_id_type=user_id`, `target_id=회원번호`.
 - **최종 실패**: 레코드를 남기고 ERROR 로그를 씁니다. 사용자 알림 메일은 아직 없습니다(코드의 TODO).
 - **보존 기한**: 최종 실패 레코드는 지우지 않으며 암호문에 이메일·Apple 토큰이 들어 있습니다. 보존 기한은 아직 정하지 않았습니다(코드의 TODO).
 - **로그**: `apple`·`kakao`가 아닌 provider는 WARNING, 이미 폐기·해제로 보고 성공 처리한 경우(`invalid_grant`, `kakao_-101`)도 WARNING으로 남깁니다.
 
 운영 체크리스트
 
-- [ ] `KAKAO_LOGIN_ADMIN_KEY`가 Keycloak 카카오 IdP 앱의 어드민 키인지 확인 (다른 앱 키면 모든 사용자가 `-101`로 성공 처리되어 실제로는 연결이 끊기지 않습니다)
+- [ ] `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY`가 Keycloak 카카오 IdP 앱(웹훅 앱과 같은 앱)의 대표 어드민 키인지 확인 (다른 앱 키면 모든 사용자가 `-101`로 성공 처리되어 실제로는 연결이 끊기지 않습니다)
 - [ ] Apple .p8 키 파일을 마운트하고 `APPLE_TEAM_ID`·`APPLE_KEY_ID`·`APPLE_PRIVATE_KEY_PATH` 설정
 - [ ] `DELETION_STORE_DIR`을 볼륨에 연결
 - [ ] `account_deletion: final failure` ERROR 로그 모니터링
@@ -346,7 +345,7 @@ docker compose up --build
 | Provider | 성공 (이미 폐기·해제 포함) | 최종 실패 (즉시) | 일시 오류 (매일 재시도, 7일 뒤 최종 실패) |
 | --- | --- | --- | --- |
 | Apple | `200`, `invalid_grant` | `refresh_token`·`client_id` 없음 | 네트워크 오류, `invalid_request`·`invalid_client` 등 그 밖의 오류, 429, 5xx, Apple 설정 누락·키 파일 오류 |
-| 카카오 | `200`, `-101`(앱에 연결되지 않은 사용자) | 회원번호 없음, `-2`(잘못된 파라미터), `-103`(휴면·없는 계정) | 네트워크 오류, `-401`(어드민 키 오류) 등 그 밖의 코드, 5xx, `KAKAO_LOGIN_ADMIN_KEY` 없음 |
+| 카카오 | `200`, `-101`(앱에 연결되지 않은 사용자) | 회원번호 없음, `-2`(잘못된 파라미터), `-103`(휴면·없는 계정) | 네트워크 오류, `-401`(어드민 키 오류) 등 그 밖의 코드, 5xx, `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY` 없음 |
 | 공통 | — | `received_at` 없음·형식 오류 (기한을 알 수 없음) | 저장된 암호문 복호화 실패(`SANDOL_DELETION_KEY` 교체·누락), 처리 중 예상 못 한 예외 |
 
 ---

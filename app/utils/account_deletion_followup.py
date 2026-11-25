@@ -175,13 +175,15 @@ async def unlink_kakao(client: httpx.AsyncClient, identity: dict[str, Any]) -> O
     target_id = identity.get("provider_user_id")
     if not target_id:
         return RESULT_FAILED, "missing_provider_user_id"
-    if not Config.KAKAO_LOGIN_ADMIN_KEY:
+    if not Config.KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY:
         return RESULT_RETRY, "kakao_not_configured"
 
     try:
         response = await client.post(
             KAKAO_UNLINK_URL,
-            headers={"Authorization": f"KakaoAK {Config.KAKAO_LOGIN_ADMIN_KEY}"},
+            headers={
+                "Authorization": f"KakaoAK {Config.KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY}"
+            },
             data={"target_id_type": "user_id", "target_id": str(target_id)},
         )
     except httpx.HTTPError:

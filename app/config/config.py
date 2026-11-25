@@ -56,6 +56,7 @@ class Config:
     )
 
     KAKAO_BOT_APP_ID: str = os.getenv("KAKAO_BOT_APP_ID", "")
+    # 카카오 앱 대표 어드민 키(웹훅 검증·연결 해제 공용). 운영 .env 호환을 위해 이름 유지
     KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY: str = os.getenv(
         "KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY", ""
     )
@@ -81,8 +82,6 @@ class Config:
     APPLE_TEAM_ID: str = os.getenv("APPLE_TEAM_ID", "").strip()
     APPLE_KEY_ID: str = os.getenv("APPLE_KEY_ID", "").strip()
     APPLE_PRIVATE_KEY_PATH: str = os.getenv("APPLE_PRIVATE_KEY_PATH", "").strip()
-    # 카카오 연결 해제용: Keycloak 카카오 로그인(IdP) 앱의 어드민 키
-    KAKAO_LOGIN_ADMIN_KEY: str = os.getenv("KAKAO_LOGIN_ADMIN_KEY", "").strip()
 
     class HttpStatus:
         """Enum: HTTP 상태 코드를 정의한다.
