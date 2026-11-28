@@ -83,6 +83,23 @@ class Config:
     APPLE_KEY_ID: str = os.getenv("APPLE_KEY_ID", "").strip()
     APPLE_PRIVATE_KEY_PATH: str = os.getenv("APPLE_PRIVATE_KEY_PATH", "").strip()
 
+    # 앱 밖(카카오·Apple) 연동 해제: 웹훅 서명 검증 대상(aud)
+    # 카카오 계정 상태 변경 웹훅 SET의 aud(대표 REST API 키)
+    KAKAO_REST_API_KEY: str = os.getenv("KAKAO_REST_API_KEY", "").strip()
+    # Apple 서버 알림 JWT의 aud로 허용할 App ID·Services ID(콤마 구분)
+    APPLE_CLIENT_IDS: List[str] = [
+        s.strip() for s in os.getenv("APPLE_CLIENT_IDS", "").split(",") if s.strip()
+    ]
+    # 앱 밖 연동 해제: Keycloak Admin API(서비스 계정, client credentials)
+    KC_ADMIN_URL: str = os.getenv("KC_ADMIN_URL", "http://keycloak:8080/auth").rstrip(
+        "/"
+    )
+    KC_ADMIN_REALM: str = os.getenv("KC_ADMIN_REALM", "Sandori").strip()
+    KC_ADMIN_CLIENT_ID: str = os.getenv("KC_ADMIN_CLIENT_ID", "").strip()
+    KC_ADMIN_CLIENT_SECRET: str = os.getenv("KC_ADMIN_CLIENT_SECRET", "").strip()
+    KC_KAKAO_IDP_ALIAS: str = os.getenv("KC_KAKAO_IDP_ALIAS", "Kakao").strip()
+    KC_APPLE_IDP_ALIAS: str = os.getenv("KC_APPLE_IDP_ALIAS", "apple").strip()
+
     class HttpStatus:
         """Enum: HTTP 상태 코드를 정의한다.
 

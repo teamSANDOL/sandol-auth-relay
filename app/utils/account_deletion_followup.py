@@ -422,11 +422,15 @@ def seconds_until_next_run(now: datetime) -> float:
     return (target - local).total_seconds()
 
 
-async def run_daily_retry() -> None:
-    """앱이 떠 있는 동안 매일 01:00 KST에 미완료 건을 재시도한다."""
+async def run_daily_retry(job: Callable[[], Awaitable[None]] | None = None) -> None:
+    """앱이 떠 있는 동안 매일 01:00 KST에 미완료 건을 재시도한다.
+
+    Args:
+        job: 재시도 작업. 없으면 탈퇴 후속 처리(retry_pending)를 돌린다.
+    """
     while True:
         await asyncio.sleep(seconds_until_next_run(datetime.now(timezone.utc)))
         try:
-            await retry_pending()
+            await (job or retry_pending)()
         except Exception:
             logger.exception("account_deletion: daily retry crashed")
