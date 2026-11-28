@@ -35,11 +35,14 @@ Auth-Relay 연동 이후의 MSA 인증 전파/JWKS 정책 문서는 `tuk_sandol_
     - [`GET /login/{lit}`](#get-loginlit)
     - [`GET /oidc/callback`](#get-oidccallback)
     - [`GET/POST /webhooks/kakao/unlink`](#getpost-webhookskakaounlink)
+    - [`POST /webhooks/kakao/account-status`](#post-webhookskakaoaccount-status)
+    - [`POST /webhooks/apple/notifications`](#post-webhooksapplenotifications)
     - [`POST /internal/account-deletions`](#post-internalaccount-deletions)
   - [챗봇 서버 토큰 관리 가이드](#챗봇-서버-토큰-관리-가이드)
   - [토큰 서명 및 검증](#토큰-서명-및-검증)
   - [탈퇴 정보 저장소](#탈퇴-정보-저장소)
   - [탈퇴 후속 처리](#탈퇴-후속-처리)
+  - [앱 밖 연동 해제 처리](#앱-밖-연동-해제-처리)
   - [세션 스토리지](#세션-스토리지)
   - [개발 가이드](#개발-가이드)
   - [트러블슈팅](#트러블슈팅)
@@ -166,6 +169,14 @@ docker-compose.yml       # 로컬 테스트용
 | `APPLE_TEAM_ID`                | 탈퇴 시 Apple 토큰 폐기: Apple Developer Team ID | `""` (없으면 일시 오류) |
 | `APPLE_KEY_ID`                 | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 키 ID | `""` (없으면 일시 오류) |
 | `APPLE_PRIVATE_KEY_PATH`       | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 개인키(.p8) 파일 경로 | `""` (없으면 일시 오류) |
+| `KAKAO_REST_API_KEY`           | 카카오 계정 상태 변경 웹훅 SET의 `aud`(카카오 IdP 앱의 대표 REST API 키) | `""` (없으면 503) |
+| `APPLE_CLIENT_IDS`             | Apple 서버 알림 JWT의 `aud`로 허용할 App ID·Services ID(콤마 구분) | `""` (없으면 503) |
+| `KC_ADMIN_URL`                 | Keycloak 내부 주소(`/auth` 포함). 루트 compose가 `KC_INTERNAL_URL`로 주입 | `http://keycloak:8080/auth` |
+| `KC_ADMIN_REALM`               | 사용자를 처리할 realm                    | `Sandori`                       |
+| `KC_ADMIN_CLIENT_ID`           | Admin API용 서비스 계정 클라이언트 ID      | `""` (없으면 일시 오류)          |
+| `KC_ADMIN_CLIENT_SECRET`       | 위 클라이언트 시크릿                       | `""` (없으면 일시 오류)          |
+| `KC_KAKAO_IDP_ALIAS`           | 카카오 IdP alias                         | `Kakao`                         |
+| `KC_APPLE_IDP_ALIAS`           | Apple IdP alias                          | `apple`                         |
 | `DEBUG`                        | `true`일 경우 DEBUG 로그 출력            | `false`                         |
 | `SESSION_CACHE_DIR`            | diskcache 저장 위치                   | `.cache/sessions`               |
 
@@ -248,8 +259,29 @@ docker compose up --build
 - 카카오 OAuth2.0 Provider의 연결 해제 웹훅을 수신하며 `GET`, `POST` 모두 처리합니다.
 - 인증 헤더는 `Authorization: KakaoAK {PRIMARY_ADMIN_KEY}` 형식이어야 하며, 대표 어드민 키와 검증합니다.
 - 필수 파라미터는 `app_id`, `user_id`, `referrer_type`이며 `group_user_token`은 선택입니다.
+- 어드민 키는 상수 시간으로 비교합니다.
 - 모든 경우(사용자 없음/오류 포함) 3초 이내 `200 OK`로 응답합니다. 응답 본문은 사용하지 않습니다.
-- 유효한 요청이면 백그라운드로 사용자 연결 해제 후속처리를 수행하며, 현재 구현은 해당 `user_id`의 relay 세션을 정리합니다.
+- 유효한 요청은 이벤트를 저장한 뒤 응답하고, 응답 후 백그라운드에서 [앱 밖 연동 해제 처리](#앱-밖-연동-해제-처리)를 합니다. 이 웹훅에는 이벤트 시각이 없어 받은 시각을 이벤트 시각으로 씁니다.
+- 카카오 문서상 오류에도 200을 줘야 하므로, 저장 실패 시 카카오가 다시 보내지 않습니다(ERROR 로그로만 남음). 계정 상태 변경 웹훅을 함께 등록하면 같은 사용자 이벤트가 한 건으로 합쳐져 보완됩니다.
+
+### `POST /webhooks/kakao/account-status`
+
+- 카카오 [계정 상태 변경 웹훅](https://developers.kakao.com/docs/latest/ko/kakaologin/callback)을 받습니다. 본문은 SET(`Content-Type: application/secevent+jwt`)입니다.
+- 검증: 헤더 `typ=secevent+jwt`, RS256 서명(공개키 `https://kauth.kakao.com/.well-known/jwks.json`, 1시간 캐시, 모르는 `kid`면 한 번 다시 조회), `iss=https://kauth.kakao.com`, `aud=KAKAO_REST_API_KEY`, `KAKAO_BOT_APP_ID`가 있으면 `app_id` 일치.
+- 처리 대상: `user-unlinked`(사유 무관, `ACCOUNT_DELETE`·`UNLINK_FROM_APPS` 등), `account-purged`. 그 밖의 이벤트는 검증 후 202만 응답합니다.
+
+| 상황 | 응답 |
+| --- | --- |
+| 검증·저장 성공(처리 대상이 아닌 이벤트 포함) | `202`, 본문 없음 |
+| 검증 실패 | `400` `{"err": "invalid_request" \| "invalid_key" \| "invalid_issuer" \| "invalid_audience", "description": ...}` (RFC 8935) |
+| 공개키 조회 실패, `KAKAO_REST_API_KEY` 없음, 저장 실패 | `503` (카카오가 다시 보냄) |
+
+### `POST /webhooks/apple/notifications`
+
+- [Sign in with Apple 서버 알림](https://developer.apple.com/documentation/signinwithapple/processing-changes-for-sign-in-with-apple-accounts)을 받습니다. 본문은 `{"payload": "<JWT>"}`입니다.
+- 검증: RS256 서명(공개키 `https://appleid.apple.com/auth/keys`), `iss=https://appleid.apple.com`, `aud`가 `APPLE_CLIENT_IDS` 중 하나. `events`는 객체와 JSON 문자열 모두 받습니다.
+- `consent-revoked`·`account-deleted` → 연동 해제, `email-disabled` → `email_deliverable=false`, `email-enabled` → 속성 삭제. 그 밖의 type은 무시합니다.
+- 응답: 성공 `200`, 검증 실패 `400`, 공개키 조회 실패·`APPLE_CLIENT_IDS` 없음·저장 실패 `503`.
 
 ### `POST /internal/account-deletions`
 
@@ -347,6 +379,27 @@ docker compose up --build
 | Apple | `200`, `invalid_grant` | `refresh_token`·`client_id` 없음 | 네트워크 오류, `invalid_request`·`invalid_client` 등 그 밖의 오류, 429, 5xx, Apple 설정 누락·키 파일 오류 |
 | 카카오 | `200`, `-101`(앱에 연결되지 않은 사용자) | 회원번호 없음, `-2`(잘못된 파라미터), `-103`(휴면·없는 계정) | 네트워크 오류, `-401`(어드민 키 오류) 등 그 밖의 코드, 5xx, `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY` 없음 |
 | 공통 | — | `received_at` 없음·형식 오류 (기한을 알 수 없음) | 저장된 암호문 복호화 실패(`SANDOL_DELETION_KEY` 교체·누락), 처리 중 예상 못 한 예외 |
+
+---
+
+## 앱 밖 연동 해제 처리
+
+구현은 `app/utils/idp_events.py`입니다. 사용자가 카카오·Apple 쪽에서 연결을 끊거나 계정을 지운 경우를 처리합니다(서비스별 데이터 삭제는 범위 밖).
+
+- **흐름**: 웹훅 검증 → `DELETION_STORE_DIR/idp-events`에 저장 → 응답 → 백그라운드에서 Keycloak Admin API 처리. 매일 01:00(KST)에 미완료 건을 재시도하고, 받은 지 7일이 지나도 실패하면 최종 실패(`idp_event: final failure` ERROR 로그, 레코드 보존)로 확정합니다.
+- **연동 해제·계정 소멸**: `GET /users?idpAlias=&idpUserId=`로 사용자를 찾고, 비밀번호·패스키(`password`, `webauthn-passwordless`) 또는 다른 IdP 연동이 있으면 해당 IdP 연동만 지우고(`DELETE /users/{id}/federated-identity/{alias}`) 세션을 모두 끊습니다(`POST /users/{id}/logout`, notBefore 갱신으로 오프라인 토큰도 무효). 없으면 사용자를 지웁니다(`DELETE /users/{id}`). 삭제 시 user-deletion 확장이 발동해 [탈퇴 후속 처리](#탈퇴-후속-처리)로 이어집니다.
+- **fail-closed**: 조회가 하나라도 실패하면 아무것도 바꾸지 않고 재시도합니다. 같은 연동의 사용자가 둘 이상이면 고르지 않고 오류로 남깁니다.
+- **재가입 보호**: 사용자의 `createdTimestamp`가 이벤트 시각보다 늦으면 재가입으로 보고 건드리지 않습니다. 이벤트 시각은 카카오 `toe`, Apple `event_time`이며 없거나 `iat`보다 크면 `iat`를 씁니다.
+- **멱등**: 연동 해제는 `{alias}:unlink:{IdP 사용자 ID}` 키로 한 건만 저장합니다(카카오 두 웹훅·재전송 중복 포함). 이메일 전달 설정은 `{alias}:email:{ID}`로 이벤트 시각이 늦은 것만 남깁니다. 이미 지워진 사용자·연동(404)은 성공으로 봅니다.
+- **로그**: IdP 사용자 ID는 마스킹하고, 토큰·시크릿·예외 메시지는 남기지 않습니다.
+
+운영 체크리스트
+
+- [ ] Keycloak `Sandori` realm에 confidential 클라이언트(예: `sandol-auth-relay-admin`)를 만들고 Client authentication·Service accounts roles만 켭니다(Standard flow 끔). Service account roles에 `realm-management`의 `view-users`(조회·연동·자격 증명 목록), `manage-users`(삭제·연동 해제·로그아웃·속성 변경)만 부여하고 `KC_ADMIN_CLIENT_ID`·`KC_ADMIN_CLIENT_SECRET`에 넣습니다.
+- [ ] Realm settings → User profile에 `email_deliverable` 속성을 추가(관리자만 보기·수정)하거나 Unmanaged attributes를 "Admin can edit"로 둡니다. 안 하면 Keycloak이 속성을 버려 `attribute_not_saved`로 재시도 후 최종 실패합니다.
+- [ ] IdP alias가 `Kakao`·`apple`과 다르면 `KC_KAKAO_IDP_ALIAS`·`KC_APPLE_IDP_ALIAS`를 맞춥니다(대소문자 구분).
+- [ ] 카카오 개발자 콘솔(Keycloak 카카오 IdP 앱): [앱] > [웹훅] > [연결 해제 웹훅]에 `https://<도메인>/relay/webhooks/kakao/unlink`, [카카오 로그인] > [계정 상태 변경 웹훅]에 `https://<도메인>/relay/webhooks/kakao/account-status`를 등록하고, 같은 앱의 대표 REST API 키를 `KAKAO_REST_API_KEY`에 넣습니다. `account-purged`(RISC)는 [카카오계정 상태 변경 내역] 동의항목 권한이 있어야 옵니다.
+- [ ] Apple Developer: Certificates, Identifiers & Profiles → 앱의 primary App ID → Sign in with Apple → Server-to-Server Notification Endpoint에 `https://<도메인>/relay/webhooks/apple/notifications`를 등록하고, 알림 `aud`가 될 수 있는 App ID(번들 ID)·Services ID를 `APPLE_CLIENT_IDS`에 넣습니다.
 
 ---
 
