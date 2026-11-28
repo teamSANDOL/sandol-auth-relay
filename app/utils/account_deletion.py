@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
@@ -16,7 +16,11 @@ from app.config import Config, logger
 
 KEY_BYTES = 32
 IV_BYTES = 12
-REQUIRED_FIELDS = ("event_id", "realm", "user_id")
+REQUIRED_FIELDS = ("event_id", "occurred_at", "realm", "user_id")
+# occurred_at 허용 범위. Keycloak은 삭제 직전에 보내고 5초 안에 응답을 받아야 하므로
+# 오래된 요청은 재전송으로 보고 거절한다. 같은 호스트 시계 차이를 위해 미래 쪽도 조금 둔다
+OCCURRED_AT_MAX_AGE = timedelta(minutes=5)
+OCCURRED_AT_MAX_AHEAD = timedelta(minutes=1)
 SQLITE_SYNCHRONOUS_FULL = 2
 
 
@@ -85,6 +89,32 @@ def decrypt_payload(key: bytes, envelope: dict[str, str]) -> dict[str, Any]:
     return payload
 
 
+def parse_occurred_at(value: Any) -> datetime | None:
+    """Java Instant.toString() 형식(UTC, Z)의 시각을 읽는다. 시간대가 없거나 틀리면 None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def check_occurred_at(payload: dict[str, Any], now: datetime) -> None:
+    """occurred_at이 허용 범위 밖이면 400으로 거절한다(재전송 방지)."""
+    moment = parse_occurred_at(payload["occurred_at"])
+    if moment is None or not (
+        now - OCCURRED_AT_MAX_AGE <= moment <= now + OCCURRED_AT_MAX_AHEAD
+    ):
+        raise _reject(status.HTTP_400_BAD_REQUEST, "invalid_payload")
+
+
+def _occurred(record: dict[str, Any]) -> datetime:
+    return parse_occurred_at(record.get("occurred_at")) or datetime.min.replace(
+        tzinfo=timezone.utc
+    )
+
+
 def store_key(realm: str, user_id: str) -> str:
     """저장소 키 `{realm}:{user_id}`를 만든다."""
     return f"{realm}:{user_id}"
@@ -104,13 +134,23 @@ def open_store() -> Cache:
 
 
 def save_deletion(envelope: dict[str, str], payload: dict[str, Any]) -> bool:
-    """암호문과 찾기용 메타데이터를 저장한다. 이미 있으면 그대로 두고 False를 돌려준다."""
+    """암호문과 찾기용 메타데이터를 저장한다. 처리 상태는 새로 시작한다.
+
+    롤백된 탈퇴의 옛 기록이 남아 있어도 다시 탈퇴하면 최신 정보로 바꾼다. 이미 있는
+    기록이 더 늦게 일어난 것이면(재전송) 그대로 두고 False를 돌려준다.
+    """
     record = {
         "event_id": payload["event_id"],
+        "occurred_at": payload["occurred_at"],
         "realm": payload["realm"],
         "user_id": payload["user_id"],
         "received_at": datetime.now(timezone.utc).isoformat(),
         "envelope": envelope,
     }
-    with open_store() as cache:
-        return cache.add(store_key(payload["realm"], payload["user_id"]), record)
+    key = store_key(payload["realm"], payload["user_id"])
+    with open_store() as cache, cache.transact():
+        old = cache.get(key)
+        if old is not None and _occurred(old) > _occurred(record):
+            return False
+        cache.set(key, record)
+        return True

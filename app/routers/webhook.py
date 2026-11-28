@@ -88,7 +88,7 @@ async def kakao_unlink_webhook(request: Request, background_tasks: BackgroundTas
             int(now.timestamp()),
             now,
         )
-        key = save_event(record)
+        key = await asyncio.to_thread(save_event, record)
         logger.info(
             "kakao_unlink_webhook: event stored (app_id=%s, user_id=%s, referrer_type=%s)",
             app_id,
@@ -129,7 +129,8 @@ async def _accept(
         logger.error("%s: cannot verify now (reason=%s)", source, e)
         return Response(status_code=503)
     try:
-        keys = [save_event(record) for record in records]
+        # diskcache(동기)가 이벤트 루프를 막지 않게 스레드에서 저장한다
+        keys = [await asyncio.to_thread(save_event, record) for record in records]
     except Exception as e:
         logger.error("%s: store failed (error=%s)", source, type(e).__name__)
         return Response(status_code=503)

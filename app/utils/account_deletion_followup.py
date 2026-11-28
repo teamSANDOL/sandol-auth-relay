@@ -29,6 +29,7 @@ import jwt
 
 from app.config import Config, logger
 from app.utils.account_deletion import decrypt_payload, load_key, open_store
+from app.utils.kc_admin import ProcessingError, user_deleted
 
 RESULT_SUCCESS = "success"
 RESULT_RETRY = "retry"
@@ -47,6 +48,8 @@ Handler = Callable[[httpx.AsyncClient, dict[str, Any]], Awaitable[Outcome]]
 # 같은 건을 동시에 처리하지 않도록 처리 중인 키를 둔다 (uvicorn 단일 프로세스 전제)
 # TODO: 워커를 여러 개 띄우면 프로세스 간 잠금이 필요하다
 _in_progress: set[str] = set()
+# 처리 중에 새 탈퇴 정보로 바뀌어 끝난 뒤 한 번 더 돌려야 하는 키
+_rerun: set[str] = set()
 
 
 def _json_field(response: httpx.Response, name: str) -> Any:
@@ -211,6 +214,7 @@ async def process_deletion(
     key: str,
     client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
+    delay: float = 0.0,
 ) -> None:
     """저장된 탈퇴 정보 한 건을 처리한다. 예외를 밖으로 내보내지 않는다.
 
@@ -218,14 +222,22 @@ async def process_deletion(
         key: 저장소 키 `{realm}:{user_id}`.
         client: 외부 호출에 쓸 HTTP 클라이언트. 없으면 새로 만든다.
         now: 판정 기준 시각. 없으면 현재 시각.
+        delay: 처리 전 기다릴 초(수신 직후 Keycloak 삭제 커밋을 기다린다).
     """
     if key in _in_progress:
         logger.info("account_deletion: already in progress (key=%s)", key)
+        _rerun.add(key)
         return
     _in_progress.add(key)
     try:
+        if delay:
+            await asyncio.sleep(delay)
         async with _http_client(client) as http:
-            await _process(key, http, now or datetime.now(timezone.utc))
+            while True:
+                _rerun.discard(key)
+                await _process(key, http, now or datetime.now(timezone.utc))
+                if key not in _rerun:
+                    break
     except Exception:
         logger.exception("account_deletion: followup crashed (key=%s)", key)
     finally:
@@ -240,6 +252,24 @@ async def _process(key: str, client: httpx.AsyncClient, now: datetime) -> None:
         return
 
     previous = record.get("providers", {})
+    try:
+        # 확장은 202를 받은 뒤에도 롤백될 수 있어, 실제로 지워진 사용자만 처리한다
+        deleted = await user_deleted(client, record["realm"], record["user_id"])
+    except ProcessingError as e:
+        _finish(key, record, previous, e.code, now)
+        return
+    if not deleted:
+        if _retry_window_over(key, record, now):
+            _replace_if_unchanged(key, record, None)
+            logger.warning(
+                "account_deletion: deletion rolled back, record dropped "
+                "(key=%s, event_id=%s)",
+                key,
+                record.get("event_id"),
+            )
+            return
+        _finish(key, record, previous, "user_still_exists", now)
+        return
     try:
         payload = decrypt_payload(load_key(), record["envelope"])
     except HTTPException as e:
@@ -331,6 +361,20 @@ def _retry_window_over(key: str, record: dict[str, Any], now: datetime) -> bool:
         return True
 
 
+def _replace_if_unchanged(
+    key: str, record: dict[str, Any], updated: dict[str, Any] | None
+) -> None:
+    """처리 중에 새 탈퇴 정보로 바뀌지 않았을 때만 기록을 바꾸거나 지운다."""
+    with open_store() as cache, cache.transact():
+        current = cache.get(key)
+        if current is None or current.get("event_id") != record.get("event_id"):
+            return
+        if updated is None:
+            cache.delete(key)
+        else:
+            cache.set(key, updated)
+
+
 def _finish(
     key: str,
     record: dict[str, Any],
@@ -345,8 +389,7 @@ def _finish(
     )
     if not waiting and all(r["result"] == RESULT_SUCCESS for r in results.values()):
         # 모든 provider가 끝났거나 처리할 연동이 없으면 탈퇴 정보를 지운다
-        with open_store() as cache:
-            cache.delete(key)
+        _replace_if_unchanged(key, record, None)
         logger.info(
             "account_deletion: completed and deleted (key=%s, event_id=%s)",
             key,
@@ -371,8 +414,7 @@ def _finish(
         "last_error": record_error,
         "status": status,
     }
-    with open_store() as cache:
-        cache.set(key, updated)
+    _replace_if_unchanged(key, record, updated)
 
     errors = {provider: r["last_error"] for provider, r in results.items()}
     if status == STATUS_FAILED:

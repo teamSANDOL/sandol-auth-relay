@@ -85,17 +85,30 @@ class FakeProviders:
     def __init__(self) -> None:
         self.apple = httpx.Response(200)
         self.kakao = httpx.Response(200, json={"id": 12345})
+        # Keycloak 사용자 조회: 기본은 삭제 완료(404)
+        self.keycloak_user = httpx.Response(404)
         self.requests: list[httpx.Request] = []
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         await asyncio.sleep(0)
+        if request.url.host == "keycloak":
+            if request.url.path.endswith("/token"):
+                return httpx.Response(200, json={"access_token": "kc-bearer"})
+            return self.keycloak_user
         if request.url.host == "appleid.apple.com":
             return self.apple
         return self.kakao
 
     def hosts(self) -> list[str]:
-        return [request.url.host for request in self.requests]
+        return [r.url.host for r in self.requests if r.url.host != "keycloak"]
+
+    def outside(self) -> list[httpx.Request]:
+        """Keycloak 사용자 확인을 뺀 provider 요청."""
+        return [r for r in self.requests if r.url.host != "keycloak"]
+
+    def keycloak_paths(self) -> list[str]:
+        return [r.url.path for r in self.requests if r.url.host == "keycloak"]
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
@@ -134,6 +147,10 @@ def configured(
         Config, "APPLE_PRIVATE_KEY_PATH", str(tmp_path / "AuthKey_TEST.p8")
     )
     monkeypatch.setattr(Config, "KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY", ADMIN_KEY)
+    monkeypatch.setattr(Config, "KC_ADMIN_URL", "http://keycloak:8080/auth")
+    monkeypatch.setattr(Config, "KC_ADMIN_REALM", "Sandori")
+    monkeypatch.setattr(Config, "KC_ADMIN_CLIENT_ID", "sandol-auth-relay-admin")
+    monkeypatch.setattr(Config, "KC_ADMIN_CLIENT_SECRET", "kc-client-cred")
 
 
 def test_all_success_deletes_record_and_sends_expected_requests(
@@ -145,7 +162,7 @@ def test_all_success_deletes_record_and_sends_expected_requests(
     run(providers)
 
     assert read_record() is None
-    apple, kakao = providers.requests
+    apple, kakao = providers.outside()
     apple_form = parse_qs(apple.content.decode())
     assert str(apple.url) == "https://appleid.apple.com/auth/revoke"
     assert apple_form["client_id"] == ["kr.sandori.app"]
@@ -228,7 +245,7 @@ def test_missing_values_fail_at_once_without_request(
     run(providers)
 
     record = read_record()
-    assert providers.requests == []
+    assert providers.outside() == []
     assert record["status"] == "failed"
     provider = identity["provider"]
     assert record["providers"][provider] == {
@@ -313,7 +330,11 @@ def test_broken_apple_key_is_temporary(
 def test_network_error_is_temporary() -> None:
     seed(KAKAO_ONLY)
 
+    providers = FakeProviders()
+
     async def fail(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "keycloak":
+            return await providers.handle(request)
         raise httpx.ConnectError("boom", request=request)
 
     async def go() -> None:
@@ -357,7 +378,7 @@ def test_final_failure_is_not_retried(caplog: pytest.LogCaptureFixture) -> None:
     run(providers, NOW + timedelta(days=1))
 
     assert read_record()["providers"]["apple"]["attempts"] == 1
-    assert providers.requests == []
+    assert providers.outside() == []
 
 
 def test_no_identities_deletes_record_without_request(
@@ -373,7 +394,7 @@ def test_no_identities_deletes_record_without_request(
     assert "provider=google" in caplog.text
 
     assert read_record() is None
-    assert providers.requests == []
+    assert providers.outside() == []
 
 
 def test_decryption_failure_is_temporary() -> None:
@@ -385,7 +406,7 @@ def test_decryption_failure_is_temporary() -> None:
     record = read_record()
     assert record["status"] == "pending"
     assert record["last_error"] == "decryption_failed"
-    assert providers.requests == []
+    assert providers.outside() == []
 
 
 def test_same_record_is_not_processed_twice_at_once() -> None:
@@ -446,7 +467,7 @@ def test_store_and_logs_keep_no_secrets(caplog: pytest.LogCaptureFixture) -> Non
     with caplog.at_level(logging.DEBUG, logger="sandol-auth-relay-service"):
         run(providers)
 
-    secret = parse_qs(providers.requests[0].content.decode())["client_secret"][0]
+    secret = parse_qs(providers.outside()[0].content.decode())["client_secret"][0]
     contents = b"".join(
         path.read_bytes()
         for path in Path(Config.DELETION_STORE_DIR).rglob("*")
@@ -462,11 +483,12 @@ def test_store_and_logs_keep_no_secrets(caplog: pytest.LogCaptureFixture) -> Non
 def test_response_is_sent_before_followup(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
 
-    async def fake_process(key: str) -> None:
+    async def fake_process(key: str, **_kwargs: object) -> None:
         events.append(f"process:{key}")
 
     monkeypatch.setattr(account_deletion_router, "process_deletion", fake_process)
-    body = json.dumps(encrypt(make_payload())).encode()
+    fresh = {**make_payload(), "occurred_at": datetime.now(timezone.utc).isoformat()}
+    body = json.dumps(encrypt(fresh)).encode()
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -595,3 +617,89 @@ def test_daily_retry_keeps_running_after_error(
         asyncio.run(followup.run_daily_retry())
 
     assert len(calls) == 2
+
+
+def test_user_still_in_keycloak_is_not_processed_yet() -> None:
+    seed()
+    providers = FakeProviders()
+    providers.keycloak_user = httpx.Response(200, json={"id": "user-1"})
+
+    run(providers)
+
+    assert providers.hosts() == []
+    assert providers.keycloak_paths()[-1] == "/auth/admin/realms/Sandori/users/user-1"
+    record = read_record()
+    assert record["status"] == "pending"
+    assert record["last_error"] == "user_still_exists"
+
+
+def test_rolled_back_deletion_is_dropped_after_window(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seed(received_at=NOW - timedelta(days=7))
+    providers = FakeProviders()
+    providers.keycloak_user = httpx.Response(200, json={"id": "user-1"})
+
+    with caplog.at_level(logging.WARNING, logger="sandol-auth-relay-service"):
+        run(providers)
+
+    assert providers.hosts() == []
+    assert read_record() is None
+    assert "rolled back" in caplog.text
+
+
+def test_keycloak_check_failure_keeps_waiting() -> None:
+    seed()
+    providers = FakeProviders()
+    providers.keycloak_user = httpx.Response(503)
+
+    run(providers)
+
+    assert providers.hosts() == []
+    assert read_record()["last_error"] == "kc_http_503"
+
+
+def test_record_replaced_during_processing_is_kept_and_processed() -> None:
+    seed(KAKAO_ONLY)
+    providers = FakeProviders()
+    original = providers.handle
+    replaced: list[bool] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "kapi.kakao.com" and not replaced:
+            replaced.append(True)
+            newer = {**make_payload(APPLE_ONLY), "event_id": "event-2"}
+            save_deletion(encrypt(newer), newer)
+            await followup.process_deletion(STORE_KEY)
+            return httpx.Response(503, text="down")
+        return await original(request)
+
+    async def go() -> None:
+        transport = httpx.MockTransport(handle)
+        async with httpx.AsyncClient(transport=transport) as client:
+            await followup.process_deletion(STORE_KEY, client, NOW)
+
+    asyncio.run(go())
+
+    # 옛 기록의 결과(카카오 일시 오류)로 새 기록을 덮지 않고, 새 기록을 바로 처리한다
+    assert read_record() is None
+    assert providers.hosts() == ["appleid.apple.com"]
+
+
+def test_first_attempt_waits_before_processing(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(followup.asyncio, "sleep", fake_sleep)
+    seed()
+
+    async def go() -> None:
+        async with FakeProviders().client() as client:
+            await followup.process_deletion(STORE_KEY, client, NOW, delay=3.0)
+
+    asyncio.run(go())
+
+    # 가짜 HTTP 처리기의 sleep(0)은 빼고 본다
+    assert [w for w in waits if w] == [3.0]

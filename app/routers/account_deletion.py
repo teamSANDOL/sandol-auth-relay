@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from app.config import logger
 from app.utils.account_deletion import (
+    check_occurred_at,
     decrypt_payload,
     load_key,
     parse_envelope,
@@ -16,6 +20,9 @@ from app.utils.account_deletion import (
 from app.utils.account_deletion_followup import process_deletion
 
 router = APIRouter(tags=["internal"])
+
+# Keycloak은 202를 받은 뒤 삭제 트랜잭션을 커밋한다. 1차 시도는 잠시 기다린 뒤 시작한다
+COMMIT_WAIT_SECONDS = 3.0
 
 
 @router.post("/internal/account-deletions")
@@ -35,10 +42,12 @@ async def receive_account_deletion(
     key = load_key()
     envelope = parse_envelope(await request.body())
     payload = decrypt_payload(key, envelope)
+    check_occurred_at(payload, datetime.now(timezone.utc))
     event_id = payload["event_id"]
 
     try:
-        created = save_deletion(envelope, payload)
+        # diskcache(동기, synchronous=FULL)가 이벤트 루프를 막지 않게 스레드에서 저장한다
+        created = await run_in_threadpool(save_deletion, envelope, payload)
     except Exception as e:
         logger.exception("account_deletion: store failed (event_id=%s)", event_id)
         raise HTTPException(
@@ -53,6 +62,8 @@ async def receive_account_deletion(
         created,
     )
     background_tasks.add_task(
-        process_deletion, store_key(payload["realm"], payload["user_id"])
+        process_deletion,
+        store_key(payload["realm"], payload["user_id"]),
+        delay=COMMIT_WAIT_SECONDS,
     )
     return JSONResponse({"event_id": event_id}, status_code=status.HTTP_202_ACCEPTED)

@@ -36,6 +36,7 @@ from app.config import Config, logger
 from app.utils.account_deletion import SQLITE_SYNCHRONOUS_FULL
 from app.utils.account_deletion_followup import RETRY_WINDOW, _http_client
 from app.utils.kakao_webhook import mask_user_id
+from app.utils.kc_admin import KeycloakAdmin, ProcessingError, json_body
 
 ACTION_UNLINK = "unlink"
 ACTION_EMAIL_DISABLED = "email_disabled"
@@ -124,16 +125,6 @@ class EventRejectedError(Exception):
 
 class EventUnavailableError(Exception):
     """공개키 조회 실패·설정 누락처럼 다시 보내면 받을 수 있는 오류."""
-
-
-class ProcessingError(Exception):
-    """처리 실패. code는 저장·로그용 오류 코드(값·토큰 없음), final이면 재시도 안 함."""
-
-    def __init__(self, code: str, final: bool = False) -> None:
-        """오류 코드와 최종 실패 여부를 담는다."""
-        super().__init__(code)
-        self.code = code
-        self.final = final
 
 
 def verify_token(
@@ -271,85 +262,6 @@ def save_event(record: dict[str, Any]) -> str:
     return key
 
 
-async def _send(
-    client: httpx.AsyncClient,
-    method: str,
-    url: str,
-    ok: tuple[int, ...] = (200, 204),
-    **kwargs: Any,
-) -> httpx.Response:
-    """요청을 보내고 ok가 아닌 상태 코드는 ProcessingError로 바꾼다."""
-    try:
-        response = await client.request(method, url, **kwargs)
-    except httpx.HTTPError as e:
-        raise ProcessingError("kc_network_error") from e
-    if response.status_code not in ok:
-        raise ProcessingError(f"kc_http_{response.status_code}")
-    return response
-
-
-def _json(response: httpx.Response, kind: type) -> Any:
-    """응답 JSON을 꺼내고 형식(list/dict)을 확인한다."""
-    try:
-        body = response.json()
-    except ValueError as e:
-        raise ProcessingError("kc_bad_response") from e
-    if not isinstance(body, kind):
-        raise ProcessingError("kc_bad_response")
-    return body
-
-
-class KeycloakAdmin:
-    """서비스 계정 토큰으로 realm Admin API를 부른다."""
-
-    def __init__(self, client: httpx.AsyncClient, token: str) -> None:
-        """HTTP 클라이언트와 액세스 토큰을 받는다."""
-        self.client = client
-        self.headers = {"Authorization": f"Bearer {token}"}
-        realm = quote(Config.KC_ADMIN_REALM, safe="")
-        self.base = f"{Config.KC_ADMIN_URL}/admin/realms/{realm}"
-
-    @classmethod
-    async def login(cls, client: httpx.AsyncClient) -> KeycloakAdmin:
-        """client credentials로 토큰을 받는다."""
-        if not (Config.KC_ADMIN_CLIENT_ID and Config.KC_ADMIN_CLIENT_SECRET):
-            raise ProcessingError("kc_not_configured")
-        realm = quote(Config.KC_ADMIN_REALM, safe="")
-        response = await _send(
-            client,
-            "POST",
-            f"{Config.KC_ADMIN_URL}/realms/{realm}/protocol/openid-connect/token",
-            ok=(200,),
-            data={
-                "grant_type": "client_credentials",
-                "client_id": Config.KC_ADMIN_CLIENT_ID,
-                "client_secret": Config.KC_ADMIN_CLIENT_SECRET,
-            },
-        )
-        token = _json(response, dict).get("access_token")
-        if not isinstance(token, str):
-            raise ProcessingError("kc_bad_response")
-        return cls(client, token)
-
-    async def call(
-        self, method: str, path: str, ok: tuple[int, ...] = (200, 204), **kwargs: Any
-    ) -> httpx.Response:
-        """realm Admin API 경로를 부른다."""
-        return await _send(
-            self.client, method, self.base + path, ok, headers=self.headers, **kwargs
-        )
-
-    async def find_user(self, alias: str, idp_user_id: str) -> dict[str, Any] | None:
-        """IdP 연동으로 사용자를 찾는다. 여러 명이면 고르지 않고 오류로 본다."""
-        response = await self.call(
-            "GET", "/users", params={"idpAlias": alias, "idpUserId": idp_user_id}
-        )
-        users = _json(response, list)
-        if len(users) > 1:
-            raise ProcessingError("multiple_users")
-        return users[0] if users else None
-
-
 def _user_path(user: dict[str, Any]) -> str:
     return f"/users/{quote(str(user['id']), safe='')}"
 
@@ -391,7 +303,7 @@ async def _relinked(admin: KeycloakAdmin, record: dict[str, Any], path: str) -> 
     """
     if record["alias"] == Config.KC_KAKAO_IDP_ALIAS:
         return await _kakao_connected(admin.client, record["idp_user_id"])
-    sessions = _json(await admin.call("GET", f"{path}/sessions"), list)
+    sessions = json_body(await admin.call("GET", f"{path}/sessions"), list)
     event_ms = record["event_time"] * 1000
     return any((s.get("start") or 0) > event_ms for s in sessions)
 
@@ -405,8 +317,8 @@ async def _unlink(admin: KeycloakAdmin, record: dict[str, Any], now: datetime) -
     if (user.get("createdTimestamp") or 0) > record["event_time"] * 1000:
         return "stale_event"
     path = _user_path(user)
-    links = _json(await admin.call("GET", f"{path}/federated-identity"), list)
-    credentials = _json(await admin.call("GET", f"{path}/credentials"), list)
+    links = json_body(await admin.call("GET", f"{path}/federated-identity"), list)
+    credentials = json_body(await admin.call("GET", f"{path}/credentials"), list)
     if await _relinked(admin, record, path):
         return "relinked"
     has_other_login = any(
@@ -434,7 +346,7 @@ async def _set_email_flag(
     if user is None:
         return "not_linked"
     path = _user_path(user)
-    rep = _json(await admin.call("GET", path), dict)
+    rep = json_body(await admin.call("GET", path), dict)
     attributes = dict(rep.get("attributes") or {})
     expected = ["false"] if record["action"] == ACTION_EMAIL_DISABLED else None
     if expected is None:
@@ -443,7 +355,7 @@ async def _set_email_flag(
         attributes[EMAIL_ATTRIBUTE] = expected
     # attributes를 보내면 빠진 속성은 지워지므로 받은 표현 전체를 돌려보낸다
     await admin.call("PUT", path, json={**rep, "attributes": attributes})
-    saved = _json(await admin.call("GET", path), dict).get("attributes") or {}
+    saved = json_body(await admin.call("GET", path), dict).get("attributes") or {}
     if saved.get(EMAIL_ATTRIBUTE) != expected:
         # 사용자 프로필에 속성이 없으면 Keycloak이 조용히 버린다
         raise ProcessingError("attribute_not_saved")

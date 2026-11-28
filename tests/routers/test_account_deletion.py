@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -21,6 +22,12 @@ APPLE_REFRESH = "secret-apple-refresh-token"
 STORE_KEY = "Sandori:user-1"
 
 
+def iso_now(delta: timedelta = timedelta(0)) -> str:
+    # Keycloak 확장은 Java Instant.toString() 형식(UTC, Z, 소수 초)으로 보낸다
+    moment = datetime.now(timezone.utc) + delta
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%f") + "123Z"
+
+
 def b64(value: bytes) -> str:
     return base64.b64encode(value).decode()
 
@@ -28,7 +35,7 @@ def b64(value: bytes) -> str:
 def make_payload(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "event_id": "event-1",
-        "occurred_at": "2026-10-30T09:16:20.358Z",
+        "occurred_at": iso_now(),
         "realm": "Sandori",
         "user_id": "user-1",
         "email": EMAIL,
@@ -61,7 +68,7 @@ def read_stored(store_dir: Path, key: str = STORE_KEY) -> dict[str, object] | No
         return cache.get(key)
 
 
-async def skip_followup(_key: str) -> None:
+async def skip_followup(_key: str, **_kwargs: object) -> None:
     return None
 
 
@@ -134,20 +141,63 @@ def test_accepts_user_without_optional_values(
     assert response.status_code == 202
 
 
-def test_duplicate_request_keeps_first_record(
+def test_newer_request_replaces_record_and_resets_status(
     client: TestClient, store_dir: Path
 ) -> None:
-    first = make_envelope()
+    first = make_envelope(occurred_at=iso_now(timedelta(seconds=-30)))
+    assert client.post(URL, json=first).status_code == 202
+    with Cache(str(store_dir)) as cache:
+        old = cache.get(STORE_KEY)
+        cache.set(STORE_KEY, {**old, "status": "failed", "providers": {"kakao": {}}})
     second = make_envelope(event_id="event-2")
 
-    assert client.post(URL, json=first).status_code == 202
     response = client.post(URL, json=second)
 
     assert response.status_code == 202
     assert response.json() == {"event_id": "event-2"}
     stored = read_stored(store_dir)
-    assert stored["event_id"] == "event-1"
-    assert stored["envelope"] == first
+    assert stored["event_id"] == "event-2"
+    assert stored["envelope"] == second
+    assert "status" not in stored
+    assert "providers" not in stored
+
+
+def test_older_request_does_not_replace_newer_record(
+    client: TestClient, store_dir: Path
+) -> None:
+    newer = make_envelope()
+    older = make_envelope(
+        event_id="event-0", occurred_at=iso_now(timedelta(minutes=-1))
+    )
+
+    assert client.post(URL, json=newer).status_code == 202
+    assert client.post(URL, json=older).status_code == 202
+
+    assert read_stored(store_dir)["event_id"] == "event-1"
+
+
+@pytest.mark.parametrize(
+    "occurred_at",
+    [
+        iso_now(timedelta(minutes=-10)),
+        iso_now(timedelta(minutes=5)),
+        "not-a-date",
+        "2026-11-26T03:00:00",
+        None,
+    ],
+)
+def test_occurred_at_out_of_range_is_rejected(
+    client: TestClient, store_dir: Path, occurred_at: str | None
+) -> None:
+    payload = make_payload(occurred_at=occurred_at)
+    if occurred_at is None:
+        del payload["occurred_at"]
+
+    response = client.post(URL, json=encrypt(json.dumps(payload).encode()))
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid_payload"
+    assert read_stored(store_dir) is None
 
 
 @pytest.mark.parametrize("header", ["X-Forwarded-For", "X-Real-IP"])

@@ -7,8 +7,7 @@ import traceback
 from fastapi import FastAPI, Request
 import uvicorn
 
-from app.routers import auth_relay_router, webhook_router
-from app.routers import account_deletion_router
+from app.routers import account_deletion_router, auth_relay_router, webhook_router
 from app.config import Config, logger
 from app.utils.account_deletion_followup import run_daily_retry
 from app.utils.idp_events import retry_pending_events

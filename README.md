@@ -325,10 +325,10 @@ POST
 
 | 상황 | 응답 |
 | --- | --- |
-| 저장 성공, 또는 같은 사용자의 중복 요청 (첫 저장 유지) | `202 {"event_id": ...}` |
+| 저장 성공 (같은 사용자는 최신 요청으로 바꾸고 처리 상태를 새로 시작, 더 오래된 재전송은 무시) | `202 {"event_id": ...}` |
 | 게이트웨이를 거친 요청 (`X-Forwarded-For` 또는 `X-Real-IP` 있음) | `404` |
 | 키가 없거나 형식이 틀림 | `503` |
-| 형식 오류 (필드 없음, `kid` 불일치, 필수 값 없음, JSON 아님) | `400` |
+| 형식 오류 (필드 없음, `kid` 불일치, 필수 값 없음, JSON 아님, `occurred_at`이 지금 기준 5분 전~1분 뒤 밖) | `400` |
 | 복호화 실패 (위조 또는 다른 키) | `401` |
 | 저장 실패 | `500` |
 
@@ -380,7 +380,8 @@ POST
 ## 탈퇴 정보 저장소
 
 - 위치는 `DELETION_STORE_DIR`(기본 `.cache/deletions`)이며, `diskcache.Cache` 기반으로 만료와 자동 삭제가 없습니다.
-- 키는 `{realm}:{user_id}`이고, 이미 있으면 덮어쓰지 않습니다.
+- 키는 `{realm}:{user_id}`입니다. 같은 사용자의 새 요청이 오면 최신 정보로 바꾸고 처리 상태를 새로 시작합니다(롤백된 탈퇴의 옛 기록이 남아 있어도 새 연동·토큰이 반영됨). 저장된 것보다 `occurred_at`이 이른 요청(재전송)은 무시합니다. 처리 중에 바뀌면 옛 처리 결과로 새 기록을 덮지 않고 끝난 뒤 바로 다시 처리합니다.
+- 키 교체: `kid`는 하나만 받습니다(다르면 400이고 Keycloak은 탈퇴를 막습니다). `SANDOL_DELETION_KEY_ID`·`SANDOL_DELETION_KEY`는 Keycloak과 auth-relay를 **동시에** 바꿔야 합니다. 바꾸기 전에 저장된 미완료 기록은 옛 키로 암호화되어 있어 복호화 실패(일시 오류)가 되므로, 미완료 기록이 없을 때 바꿉니다.
 - 받은 암호문 그대로와 찾기용 메타데이터(`event_id`, `realm`, `user_id`, `received_at`)만 저장합니다. 이메일과 refresh token은 평문으로 남지 않습니다.
 - 후속 처리 결과로 `status`(`pending`/`failed`), `providers`(provider별 `result`·`attempts`·`last_error`), `last_error`(복호화 실패 등)가 더해집니다. 오류 코드만 남기고 토큰·키·응답 본문은 남기지 않습니다.
 - 모든 provider가 성공하면(처리할 연동이 없을 때 포함) 레코드를 지우고, 최종 실패한 레코드는 남깁니다.
@@ -392,7 +393,8 @@ POST
 
 구현은 `app/utils/account_deletion_followup.py`입니다.
 
-- **실행 시점**: 수신 저장 직후 1차 시도(응답 후 백그라운드), 이후 앱이 떠 있는 동안 매일 01:00(KST)에 `pending` 건을 재시도합니다. 받은 지(`received_at`) 7일이 지나도 일시 오류면 최종 실패로 확정합니다.
+- **삭제 확인**: Keycloak 확장은 202를 받은 뒤 삭제를 커밋하며, 그 뒤 단계에서 롤백될 수도 있습니다. 그래서 provider 처리 전에 Admin API(`GET /users/{id}`)로 사용자가 실제로 지워졌는지(404) 확인합니다. 아직 있으면 `user_still_exists`로 재시도하고, 받은 지 7일이 지나도 있으면 롤백된 탈퇴로 보고 기록을 지웁니다(WARNING). 조회 실패는 일시 오류입니다. [앱 밖 연동 해제 처리](#앱-밖-연동-해제-처리)의 `KC_ADMIN_*` 서비스 계정을 같이 씁니다.
+- **실행 시점**: 수신 저장 직후 커밋을 기다려 3초 뒤 1차 시도(응답 후 백그라운드), 이후 앱이 떠 있는 동안 매일 01:00(KST)에 `pending` 건을 재시도합니다. 받은 지(`received_at`) 7일이 지나도 일시 오류면 최종 실패로 확정합니다.
 - **대상**: identities 중 `apple`, `kakao`만 처리합니다. 이미 성공했거나 최종 실패한 provider는 다시 부르지 않습니다.
 - **동시 처리 방지**: 같은 키는 한 번에 하나만 처리합니다. uvicorn 단일 프로세스를 전제로 한 메모리 잠금입니다.
 - **Apple**: `POST https://appleid.apple.com/auth/revoke` (`client_id`, `client_secret`, `token=refresh_token`, `token_type_hint=refresh_token`). `client_secret`은 ES256 JWT(`kid`=`APPLE_KEY_ID`, `iss`=`APPLE_TEAM_ID`, `aud`=`https://appleid.apple.com`, `sub`=`client_id`, 5분 유효)입니다.
