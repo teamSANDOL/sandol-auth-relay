@@ -27,6 +27,34 @@ if not logger.handlers:
     logger.addHandler(console_handler)
 
 
+# uvicorn 접속 로그 인자 (client, method, path, http_version, status) 중 path 위치
+ACCESS_LOG_PATH_INDEX = 2
+
+
+class WebhookQueryFilter(logging.Filter):
+    """uvicorn 접속 로그에서 웹훅 경로의 쿼리스트링을 지운다.
+
+    카카오 연결 해제 웹훅은 GET이면 user_id 등을 쿼리로 보낸다. 접속 로그 인자는
+    (client, method, path, http_version, status)이고 path에 root_path(/relay)가 붙을
+    수 있어 "/webhooks/" 포함 여부로 판단한다.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """웹훅 경로면 path 인자에서 "?" 뒤를 잘라 낸다."""
+        args = record.args
+        i = ACCESS_LOG_PATH_INDEX
+        if isinstance(args, tuple) and len(args) > i:
+            path = args[i]
+            if isinstance(path, str) and "/webhooks/" in path:
+                record.args = (*args[:i], path.split("?", 1)[0], *args[i + 1 :])
+        return True
+
+
+# uvicorn은 로깅 설정 뒤 앱을 불러오고 dictConfig는 기존 필터를 지우지 않으므로
+# 실행 방식(CLI, Dockerfile CMD, uvicorn.run)과 관계없이 적용된다
+logging.getLogger("uvicorn.access").addFilter(WebhookQueryFilter())
+
+
 def parse_issue_link_auth_mode(raw: str | None) -> str:
     """ISSUE_LINK_AUTH_MODE 값을 정규화한다(trim·소문자, 빈 값은 warn).
 
