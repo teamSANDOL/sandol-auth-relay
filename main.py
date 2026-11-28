@@ -9,7 +9,7 @@ import uvicorn
 
 from app.routers import auth_relay_router, webhook_router
 from app.routers import account_deletion_router
-from app.config import logger
+from app.config import Config, logger
 from app.utils.account_deletion_followup import run_daily_retry
 from app.utils.idp_events import retry_pending_events
 from app.utils.clients import client_registry_init
@@ -21,6 +21,12 @@ async def lifespan(app: FastAPI):
     logger.info("🚀 서비스 시작:")
     client_registry = client_registry_init()
     client_registry.validate()
+    if Config.ISSUE_LINK_AUTH_MODE not in {"off", "warn", "enforce"}:
+        raise RuntimeError("ISSUE_LINK_AUTH_MODE must be one of off|warn|enforce")
+    logger.info("issue_login_link auth mode: %s", Config.ISSUE_LINK_AUTH_MODE)
+    for key, cfg in client_registry.all().items():
+        if not cfg.issue_link_secret:
+            logger.warning("issue_link_secret missing for client '%s'", key)
     # 회원 탈퇴 후속 처리: 매일 01:00 KST에 미완료 건 재시도
     # 앱 밖 연동 해제 이벤트: 같은 시각에 미완료 건 재시도
     retry_tasks = [
