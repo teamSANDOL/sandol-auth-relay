@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -28,6 +29,19 @@ from app.utils.kakao_webhook import (
 )
 
 router = APIRouter(tags=["webhook"])
+
+# 서명 토큰 한 개면 충분하다. 더 큰 본문은 끝까지 읽지 않고 거절한다
+MAX_EVENT_BODY_BYTES = 64 * 1024
+
+
+async def _read_limited(request: Request) -> bytes | None:
+    """본문을 읽는다. MAX_EVENT_BODY_BYTES를 넘으면 읽기를 멈추고 None을 돌려준다."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_EVENT_BODY_BYTES:
+            return None
+    return bytes(body)
 
 
 @router.api_route("/webhooks/kakao/unlink", methods=["GET", "POST"])
@@ -136,7 +150,14 @@ async def kakao_account_status_webhook(
     request: Request, background_tasks: BackgroundTasks
 ) -> Response:
     """카카오 계정 상태 변경 웹훅(SET). 성공은 본문 없는 202, 검증 실패는 400(RFC 8935)."""
-    token = (await request.body()).decode("utf-8", errors="replace").strip()
+    body = await _read_limited(request)
+    if body is None:
+        logger.warning("kakao_account_status: rejected (err=body_too_large)")
+        return JSONResponse(
+            {"err": "invalid_request", "description": "body too large"},
+            status_code=Config.HttpStatus.BAD_REQUEST,
+        )
+    token = body.decode("utf-8", errors="replace").strip()
     failed = await _accept(
         "kakao_account_status", token, kakao_records, background_tasks
     )
@@ -148,8 +169,9 @@ async def apple_notifications_webhook(
     request: Request, background_tasks: BackgroundTasks
 ) -> Response:
     """Sign in with Apple 서버 알림. 본문은 {"payload": "<JWT>"}이다."""
+    raw = await _read_limited(request)
     try:
-        body = await request.json()
+        body = json.loads(raw) if raw is not None else None
     except ValueError:
         body = None
     token = body.get("payload") if isinstance(body, dict) else None

@@ -382,3 +382,59 @@ def test_webhook_logs_keep_no_identifiers(
 
     for value in (KAKAO_ID, APPLE_SUB, ADMIN_KEY):
         assert value not in caplog.text
+
+
+def test_oversized_body_is_rejected(processed: list[str]) -> None:
+    padding = " " * (64 * 1024)
+    kakao = post_set(kakao_set() + padding)
+    apple = TestClient(app).post(
+        "/webhooks/apple/notifications",
+        content=json.dumps(
+            {"payload": apple_jwt(apple_event("consent-revoked")), "pad": padding}
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert kakao.status_code == 400
+    assert kakao.json()["err"] == "invalid_request"
+    assert apple.status_code == 400
+    assert stored() == {}
+
+
+class CountingJwks(idp_events.CooldownJWKClient):
+    def __init__(self) -> None:
+        super().__init__("https://jwks.example.com/keys")
+        self.fetches = 0
+
+    def fetch_data(self) -> Any:
+        self.fetches += 1
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(PRIVATE_KEY.public_key()))
+        jwk_set = {"keys": [{**jwk, "kid": "k1", "use": "sig", "alg": "RS256"}]}
+        # 실제 fetch_data처럼 성공한 조회를 캐시에 넣는다
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(jwk_set)
+        return jwk_set
+
+
+def test_unknown_kid_refetches_jwks_at_most_once_per_cooldown() -> None:
+    jwks = CountingJwks()
+    assert jwks.get_signing_key("k1").key_id == "k1"
+    assert jwks.fetches == 1
+
+    with pytest.raises(jwt.PyJWKClientError):
+        jwks.get_signing_key("unknown-1")
+    assert jwks.fetches == 2
+    for kid in ("unknown-2", "unknown-3", "k1-rotated"):
+        with pytest.raises(jwt.PyJWKClientConnectionError):
+            jwks.get_signing_key(kid)
+    assert jwks.fetches == 2
+    assert jwks.get_signing_key("k1").key_id == "k1"
+
+
+def test_unknown_kid_during_cooldown_asks_for_resend(
+    processed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cooling = jwt.PyJWKClientConnectionError("jwks refresh cooldown")
+    monkeypatch.setattr(idp_events, "kakao_jwks", FakeJwks(cooling))
+
+    assert post_set(kakao_set()).status_code == 503

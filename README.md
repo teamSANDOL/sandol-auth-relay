@@ -388,9 +388,13 @@ docker compose up --build
 
 - **흐름**: 웹훅 검증 → `DELETION_STORE_DIR/idp-events`에 저장 → 응답 → 백그라운드에서 Keycloak Admin API 처리. 매일 01:00(KST)에 미완료 건을 재시도하고, 받은 지 7일이 지나도 실패하면 최종 실패(`idp_event: final failure` ERROR 로그, 레코드 보존)로 확정합니다.
 - **연동 해제·계정 소멸**: `GET /users?idpAlias=&idpUserId=`로 사용자를 찾고, 비밀번호·패스키(`password`, `webauthn-passwordless`) 또는 다른 IdP 연동이 있으면 해당 IdP 연동만 지우고(`DELETE /users/{id}/federated-identity/{alias}`) 세션을 모두 끊습니다(`POST /users/{id}/logout`, notBefore 갱신으로 오프라인 토큰도 무효). 없으면 사용자를 지웁니다(`DELETE /users/{id}`). 삭제 시 user-deletion 확장이 발동해 [탈퇴 후속 처리](#탈퇴-후속-처리)로 이어집니다.
-- **fail-closed**: 조회가 하나라도 실패하면 아무것도 바꾸지 않고 재시도합니다. 같은 연동의 사용자가 둘 이상이면 고르지 않고 오류로 남깁니다.
-- **재가입 보호**: 사용자의 `createdTimestamp`가 이벤트 시각보다 늦으면 재가입으로 보고 건드리지 않습니다. 이벤트 시각은 카카오 `toe`, Apple `event_time`이며 없거나 `iat`보다 크면 `iat`를 씁니다.
-- **멱등**: 연동 해제는 `{alias}:unlink:{IdP 사용자 ID}` 키로 한 건만 저장합니다(카카오 두 웹훅·재전송 중복 포함). 이메일 전달 설정은 `{alias}:email:{ID}`로 이벤트 시각이 늦은 것만 남깁니다. 이미 지워진 사용자·연동(404)은 성공으로 봅니다.
+- **fail-closed**: 조회가 하나라도 실패하면 아무것도 바꾸지 않고 재시도합니다. 같은 연동의 사용자가 둘 이상이면 고르지 않고 오류로 남깁니다. 연동만 지울 때는 세션을 먼저 끊고 연동을 지웁니다(중간 실패 후 재시도에서도 둘 다 수행).
+- **재가입·재연동 보호**: Keycloak 연동에는 만든 시각이 없어 다음으로 판단합니다.
+  - 사용자의 `createdTimestamp`가 이벤트 시각보다 늦으면 재가입으로 보고 건드리지 않습니다. 이벤트 시각은 카카오 `toe`, Apple `event_time`이며 없거나 `iat`보다 크면 `iat`를 씁니다.
+  - 카카오: 처리 직전에 [사용자 정보 조회](https://developers.kakao.com/docs/latest/ko/kakaologin/rest-api)(`GET https://kapi.kakao.com/v2/user/me`, 어드민 키, `target_id_type=user_id`)로 현재 연결 상태를 묻습니다. 200(연결됨)이면 재연동으로 보고 건드리지 않고, `-101`·`-103`([에러 코드](https://developers.kakao.com/docs/latest/ko/kakaologin/trouble-shooting))일 때만 진행합니다. 그 밖의 응답은 재시도합니다.
+  - Apple: 상태 조회 API가 없어 이벤트 뒤에 시작된 Keycloak 세션(`GET /users/{id}/sessions`의 `start`)이 있으면 재연동으로 봅니다. Apple만으로 로그인하는 사용자의 삭제는 이벤트 뒤 30분 안에만 하고, 그 뒤에는 삭제하지 않고 `manual_review` 최종 실패로 남깁니다.
+- **멱등·재전송**: `{alias}:unlink:{IdP 사용자 ID}`, `{alias}:email:{ID}` 키로 사용자·종류별 한 건만 둡니다. 처리한 건은 `status=done`으로 남겨, 같은 이벤트나 더 오래된 이벤트가 다시 와도 무시합니다(최종 실패 건도 더 늦은 이벤트가 오면 새로 처리). 대기 중인 연동 해제와 겹치는 이벤트는 중복으로 보고, 이메일은 더 늦은 이벤트로 바꿉니다. 처리 중에 새 이벤트가 오면 끝난 뒤 바로 한 번 더 처리합니다. 이미 지워진 사용자·연동(404)은 성공으로 봅니다.
+- **웹훅 보호**: 본문은 64KiB까지만 읽습니다. 모르는 `kid`로 공개키를 다시 받는 일은 60초에 한 번으로 제한하고, 그 사이 요청은 503(재전송 요청)으로 응답합니다.
 - **로그**: IdP 사용자 ID는 마스킹하고, 토큰·시크릿·예외 메시지는 남기지 않습니다.
 
 운영 체크리스트
