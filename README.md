@@ -435,7 +435,7 @@ POST
 
 운영 체크리스트
 
-- [ ] Keycloak `Sandori` realm에 confidential 클라이언트(예: `sandol-auth-relay-admin`)를 만들고 Client authentication·Service accounts roles만 켭니다(Standard flow 끔). Service account roles에 `realm-management`의 `view-users`(조회·연동·자격 증명 목록), `manage-users`(삭제·연동 해제·로그아웃·속성 변경)만 부여하고 `KC_ADMIN_CLIENT_ID`·`KC_ADMIN_CLIENT_SECRET`에 넣습니다.
+- [ ] Keycloak `Sandori` realm의 기존 `auth-relay` 클라이언트를 씁니다(없으면 confidential 클라이언트를 만들고 Client authentication·Service accounts roles를 켭니다). Service account roles에 `realm-management`의 `view-users`(조회·연동·자격 증명 목록), `manage-users`(삭제·연동 해제·로그아웃·속성 변경)만 부여하고 `KC_ADMIN_CLIENT_ID`·`KC_ADMIN_CLIENT_SECRET`에 넣습니다.
 - [ ] Realm settings → User profile에 `email_deliverable` 속성을 추가(관리자만 보기·수정)하거나 Unmanaged attributes를 "Admin can edit"로 둡니다. 안 하면 Keycloak이 속성을 버려 `attribute_not_saved`로 재시도 후 최종 실패합니다.
 - [ ] IdP alias가 `Kakao`·`apple`과 다르면 `KC_KAKAO_IDP_ALIAS`·`KC_APPLE_IDP_ALIAS`를 맞춥니다(대소문자 구분).
 - [ ] 카카오 개발자 콘솔(Keycloak 카카오 IdP 앱): [앱] > [웹훅] > [연결 해제 웹훅]에 `https://<도메인>/relay/webhooks/kakao/unlink`, [카카오 로그인] > [계정 상태 변경 웹훅]에 `https://<도메인>/relay/webhooks/kakao/account-status`를 등록하고, 같은 앱의 대표 REST API 키를 `KAKAO_REST_API_KEY`에 넣습니다. `account-purged`(RISC)는 [카카오계정 상태 변경 내역] 동의항목 권한이 있어야 옵니다.
