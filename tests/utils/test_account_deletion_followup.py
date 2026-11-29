@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -87,6 +89,8 @@ class FakeProviders:
         self.kakao = httpx.Response(200, json={"id": 12345})
         # Keycloak 사용자 조회: 기본은 삭제 완료(404)
         self.keycloak_user = httpx.Response(404)
+        # handol-bff 푸시 기기 삭제: 기본은 성공(204). 예외를 넣으면 그대로 던진다
+        self.bff: httpx.Response | Exception = httpx.Response(204)
         self.requests: list[httpx.Request] = []
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
@@ -98,6 +102,10 @@ class FakeProviders:
             return self.keycloak_user
         if request.url.host == "appleid.apple.com":
             return self.apple
+        if request.url.host == "handol-bff":
+            if isinstance(self.bff, Exception):
+                raise self.bff
+            return self.bff
         return self.kakao
 
     def hosts(self) -> list[str]:
@@ -151,6 +159,9 @@ def configured(
     monkeypatch.setattr(Config, "KC_ADMIN_REALM", "Sandori")
     monkeypatch.setattr(Config, "KC_ADMIN_CLIENT_ID", "sandol-auth-relay-admin")
     monkeypatch.setattr(Config, "KC_ADMIN_CLIENT_SECRET", "kc-client-cred")
+    # 개발자 셸의 환경변수와 상관없이 기본은 handol-bff 단계 없음
+    monkeypatch.setattr(Config, "HANDOL_BFF_INTERNAL_URL", "")
+    monkeypatch.setattr(Config, "HANDOL_BFF_HMAC_SECRET", "")
 
 
 def test_all_success_deletes_record_and_sends_expected_requests(
@@ -703,3 +714,144 @@ def test_first_attempt_waits_before_processing(monkeypatch: pytest.MonkeyPatch) 
 
     # 가짜 HTTP 처리기의 sleep(0)은 빼고 본다
     assert [w for w in waits if w] == [3.0]
+
+
+BFF_KEY = "bff-shared-hmac-value"
+
+
+@pytest.fixture
+def bff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Config, "HANDOL_BFF_INTERNAL_URL", "http://handol-bff/bff")
+    monkeypatch.setattr(Config, "HANDOL_BFF_HMAC_SECRET", BFF_KEY)
+
+
+def bff_requests(providers: FakeProviders) -> list[httpx.Request]:
+    return [r for r in providers.requests if r.url.host == "handol-bff"]
+
+
+def test_bff_is_skipped_when_url_is_not_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Config, "HANDOL_BFF_HMAC_SECRET", BFF_KEY)
+    seed([])
+    providers = FakeProviders()
+
+    run(providers)
+
+    assert read_record() is None
+    assert providers.outside() == []
+
+
+@pytest.mark.usefixtures("bff")
+def test_bff_devices_are_deleted_with_signed_request() -> None:
+    seed()
+    providers = FakeProviders()
+
+    run(providers)
+
+    assert read_record() is None
+    (request,) = bff_requests(providers)
+    assert request.method == "DELETE"
+    assert str(request.url) == "http://handol-bff/bff/internal/users/user-1"
+    ts = request.headers["X-Relay-Timestamp"]
+    # handol-bff verify_relay_signature와 같은 계산
+    canonical = json.dumps(
+        {"aud": "bff", "method": "DELETE", "sub": "user-1", "ts": int(ts)},
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    mac = hmac.new(BFF_KEY.encode(), canonical.encode(), hashlib.sha256)
+    expected = base64.urlsafe_b64encode(mac.digest()).decode().rstrip("=")
+    assert request.headers["X-Relay-Signature"] == expected
+
+
+@pytest.mark.usefixtures("bff")
+@pytest.mark.parametrize(
+    ("response", "code"),
+    [
+        (httpx.Response(503, text="down"), "http_503"),
+        (httpx.Response(401, json={"detail": "Invalid"}), "http_401"),
+        (httpx.ConnectError("refused"), "network_error"),
+    ],
+)
+def test_bff_error_keeps_pending_and_retries_only_bff(
+    response: httpx.Response | Exception, code: str
+) -> None:
+    seed()
+    providers = FakeProviders()
+    providers.bff = response
+
+    run(providers)
+
+    record = read_record()
+    assert record["status"] == "pending"
+    assert record["providers"]["handol_bff"] == {
+        "result": "retry",
+        "attempts": 1,
+        "last_error": code,
+    }
+    assert record["providers"]["apple"]["result"] == "success"
+
+    providers.bff = httpx.Response(204)
+    run(providers, NOW + timedelta(days=1))
+
+    assert read_record() is None
+    assert providers.hosts() == [
+        "handol-bff",
+        "appleid.apple.com",
+        "kapi.kakao.com",
+        "handol-bff",
+    ]
+
+
+@pytest.mark.usefixtures("bff")
+def test_bff_missing_secret_is_temporary_without_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Config, "HANDOL_BFF_HMAC_SECRET", "")
+    seed([])
+    providers = FakeProviders()
+
+    run(providers)
+
+    record = read_record()
+    assert record["status"] == "pending"
+    assert record["providers"]["handol_bff"]["last_error"] == "bff_not_configured"
+    assert bff_requests(providers) == []
+
+
+@pytest.mark.usefixtures("bff")
+def test_bff_error_after_seven_days_is_final_failure() -> None:
+    seed([], received_at=NOW - timedelta(days=7))
+    providers = FakeProviders()
+    providers.bff = httpx.Response(503, text="down")
+
+    run(providers)
+
+    record = read_record()
+    assert record["status"] == "failed"
+    assert record["providers"]["handol_bff"]["result"] == "failed"
+
+
+@pytest.mark.usefixtures("bff")
+def test_bff_is_called_once_even_when_decryption_fails() -> None:
+    seed(received_at=NOW, key=os.urandom(32))
+    providers = FakeProviders()
+
+    run(providers)
+    run(providers, NOW + timedelta(days=1))
+
+    record = read_record()
+    assert record["status"] == "pending"
+    assert record["providers"]["handol_bff"]["result"] == "success"
+    assert len(bff_requests(providers)) == 1
+
+
+@pytest.mark.usefixtures("bff")
+def test_bff_is_not_called_while_user_still_exists() -> None:
+    seed([])
+    providers = FakeProviders()
+    providers.keycloak_user = httpx.Response(200, json={"id": "user-1"})
+
+    run(providers)
+
+    assert bff_requests(providers) == []

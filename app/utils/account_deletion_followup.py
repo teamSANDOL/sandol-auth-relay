@@ -1,4 +1,4 @@
-"""회원 탈퇴 후속 처리(Apple 토큰 폐기, 카카오 연결 해제)를 담당하는 모듈입니다.
+"""회원 탈퇴 후속 처리(Apple 토큰 폐기, 카카오 연결 해제, 앱 푸시 기기 삭제)를 담당하는 모듈입니다.
 
 저장된 암호문을 풀어 provider별로 처리하고, 결과(성공/일시 오류/최종 실패)를
 레코드에 남긴다. 평문 이메일·토큰은 저장하거나 로그에 남기지 않는다.
@@ -13,15 +13,22 @@
   매일 재시도하고 받은 지 7일이 지나도 일시 오류면 최종 실패로 확정한다.
   received_at이 없거나 읽을 수 없으면 기한을 알 수 없으므로 바로 최종 실패로 확정한다.
 - Apple·카카오 외 provider는 건너뛰고 WARNING 로그를 남긴다.
+- handol-bff(한돌이 앱 서버)의 푸시 기기 삭제는 연동 계정과 상관없이 탈퇴한 모든 사용자에게
+  한다. 2xx만 성공이고 그 밖은 모두 일시 오류다. HANDOL_BFF_INTERNAL_URL이 비면 건너뛴다.
 """
 
 from __future__ import annotations
 
 import asyncio
+from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import time
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import HTTPException
 import httpx
@@ -30,6 +37,7 @@ import jwt
 from app.config import Config, logger
 from app.utils.account_deletion import decrypt_payload, load_key, open_store
 from app.utils.kc_admin import ProcessingError, user_deleted
+from app.utils.security import canonical_json
 
 RESULT_SUCCESS = "success"
 RESULT_RETRY = "retry"
@@ -201,6 +209,53 @@ HANDLERS: dict[str, Handler] = {
 }
 
 
+# 레코드 providers에 handol-bff 결과를 남길 때 쓰는 이름(연동 provider 이름과 겹치지 않는다)
+BFF_RESULT_KEY = "handol_bff"
+
+
+def sign_bff_deletion(user_id: str, ts: int) -> str:
+    """handol-bff 내부 탈퇴 API의 서명을 만든다.
+
+    handol-bff verify_relay_signature와 같은 계약이다(relay→chatbot 서명 형식에 aud="bff").
+    """
+    canonical = canonical_json(
+        {"aud": "bff", "method": "DELETE", "sub": user_id, "ts": ts}
+    )
+    mac = hmac.new(
+        Config.HANDOL_BFF_HMAC_SECRET.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    )
+    return urlsafe_b64encode(mac.digest()).decode().rstrip("=")
+
+
+async def delete_bff_devices(
+    client: httpx.AsyncClient, identity: dict[str, Any]
+) -> Outcome:
+    """handol-bff에서 사용자의 푸시 기기 등록을 지우고 판정 결과를 돌려준다.
+
+    BFF 쪽은 멱등(없어도 204)이라 최종 실패로 볼 응답이 없다. 401(비밀 불일치·시계 차이),
+    503(BFF에 비밀 미설정) 모두 운영에서 고치면 풀리므로 일시 오류다.
+    """
+    if not Config.HANDOL_BFF_HMAC_SECRET:
+        return RESULT_RETRY, "bff_not_configured"
+    user_id = str(identity["user_id"])
+    ts = int(time.time())
+    try:
+        response = await client.delete(
+            f"{Config.HANDOL_BFF_INTERNAL_URL}/internal/users/{quote(user_id, safe='')}",
+            headers={
+                "X-Relay-Timestamp": str(ts),
+                "X-Relay-Signature": sign_bff_deletion(user_id, ts),
+            },
+        )
+    except httpx.HTTPError:
+        return RESULT_RETRY, "network_error"
+    if response.is_success:
+        return RESULT_SUCCESS, "ok"
+    return RESULT_RETRY, f"http_{response.status_code}"
+
+
 def _http_client(
     client: httpx.AsyncClient | None,
 ) -> AbstractAsyncContextManager[httpx.AsyncClient]:
@@ -270,6 +325,9 @@ async def _process(key: str, client: httpx.AsyncClient, now: datetime) -> None:
             return
         _finish(key, record, previous, "user_still_exists", now)
         return
+    if Config.HANDOL_BFF_INTERNAL_URL:
+        # 암호문이 필요 없으므로 복호화 실패와 상관없이 먼저 처리한다
+        previous = await _run_bff(key, client, record, previous)
     try:
         payload = decrypt_payload(load_key(), record["envelope"])
     except HTTPException as e:
@@ -278,6 +336,37 @@ async def _process(key: str, client: httpx.AsyncClient, now: datetime) -> None:
         return
     results = await _run_handlers(key, client, payload, previous)
     _finish(key, record, results, None, now)
+
+
+async def _run_bff(
+    key: str,
+    client: httpx.AsyncClient,
+    record: dict[str, Any],
+    previous: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """handol-bff 푸시 기기 삭제가 아직 안 끝났으면 시도하고 결과를 더해 돌려준다."""
+    last = previous.get(BFF_RESULT_KEY, {})
+    if last.get("result") in (RESULT_SUCCESS, RESULT_FAILED):
+        return previous
+    result, code = await _call_handler(
+        key, BFF_RESULT_KEY, delete_bff_devices, client, {"user_id": record["user_id"]}
+    )
+    logger.info(
+        "account_deletion: provider processed "
+        "(event_id=%s, provider=%s, result=%s, code=%s)",
+        record.get("event_id"),
+        BFF_RESULT_KEY,
+        result,
+        code,
+    )
+    return {
+        **previous,
+        BFF_RESULT_KEY: {
+            "result": result,
+            "attempts": last.get("attempts", 0) + 1,
+            "last_error": None if result == RESULT_SUCCESS else code,
+        },
+    }
 
 
 async def _run_handlers(
