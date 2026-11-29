@@ -1,11 +1,11 @@
 from __future__ import annotations
 
+from hmac import compare_digest
 from urllib.parse import parse_qs
 
 from fastapi import Request
 
 from app.config import Config, logger
-from app.utils.storage import sess_delete_by_chatbot_user_id
 
 MASK_MIN_LENGTH = 8
 
@@ -46,11 +46,17 @@ def is_valid_primary_admin_key(admin_key: str | None) -> bool:
         )
         return False
 
-    if admin_key != primary_admin_key:
+    if admin_key is None:
+        return False
+    # 키 비교 시간으로 값을 추측하지 못하게 상수 시간 비교를 쓴다
+    received = admin_key.encode()
+    if not compare_digest(received, primary_admin_key.encode()):
         return False
 
-    allowed_admin_keys = set(Config.KAKAO_WEBHOOK_ALLOWED_ADMIN_KEYS)
-    if allowed_admin_keys and admin_key not in allowed_admin_keys:
+    allowed_admin_keys = Config.KAKAO_WEBHOOK_ALLOWED_ADMIN_KEYS
+    if allowed_admin_keys and not any(
+        compare_digest(received, key.encode()) for key in allowed_admin_keys
+    ):
         return False
 
     return True
@@ -68,22 +74,3 @@ async def parse_webhook_payload(request: Request) -> dict[str, str]:
         payload.update({key: values[-1] for key, values in parsed_form.items()})
 
     return payload
-
-
-def process_kakao_unlink_event(
-    app_id: str,
-    user_id: str,
-    referrer_type: str,
-    group_user_token: str | None,
-) -> None:
-    #TODO: unlink 이벤트 처리 실제 로직 구현(Keycloak 연결 해제)
-    deleted_session_count = sess_delete_by_chatbot_user_id(user_id)
-    masked_user_id = mask_user_id(user_id)
-    logger.info(
-        "kakao_unlink_webhook: unlink processed (app_id=%s, user_id=%s, referrer_type=%s, group_user_token=%s, deleted_sessions=%s)",
-        app_id,
-        masked_user_id,
-        referrer_type,
-        group_user_token,
-        deleted_session_count,
-    )

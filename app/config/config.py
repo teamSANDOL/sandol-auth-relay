@@ -27,6 +27,34 @@ if not logger.handlers:
     logger.addHandler(console_handler)
 
 
+# uvicorn 접속 로그 인자 (client, method, path, http_version, status) 중 path 위치
+ACCESS_LOG_PATH_INDEX = 2
+
+
+class WebhookQueryFilter(logging.Filter):
+    """uvicorn 접속 로그에서 웹훅 경로의 쿼리스트링을 지운다.
+
+    카카오 연결 해제 웹훅은 GET이면 user_id 등을 쿼리로 보낸다. 접속 로그 인자는
+    (client, method, path, http_version, status)이고 path에 root_path(/relay)가 붙을
+    수 있어 "/webhooks/" 포함 여부로 판단한다.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """웹훅 경로면 path 인자에서 "?" 뒤를 잘라 낸다."""
+        args = record.args
+        i = ACCESS_LOG_PATH_INDEX
+        if isinstance(args, tuple) and len(args) > i:
+            path = args[i]
+            if isinstance(path, str) and "/webhooks/" in path:
+                record.args = (*args[:i], path.split("?", 1)[0], *args[i + 1 :])
+        return True
+
+
+# uvicorn은 로깅 설정 뒤 앱을 불러오고 dictConfig는 기존 필터를 지우지 않으므로
+# 실행 방식(CLI, Dockerfile CMD, uvicorn.run)과 관계없이 적용된다
+logging.getLogger("uvicorn.access").addFilter(WebhookQueryFilter())
+
+
 def parse_issue_link_auth_mode(raw: str | None) -> str:
     """ISSUE_LINK_AUTH_MODE 값을 정규화한다(trim·소문자, 빈 값은 warn).
 
@@ -72,6 +100,7 @@ class Config:
     )
 
     KAKAO_BOT_APP_ID: str = os.getenv("KAKAO_BOT_APP_ID", "")
+    # 카카오 앱 대표 어드민 키(웹훅 검증·연결 해제 공용). 운영 .env 호환을 위해 이름 유지
     KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY: str = os.getenv(
         "KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY", ""
     )
@@ -85,6 +114,35 @@ class Config:
     REDIRECT_ALLOWLIST: List[str] = [
         s.strip() for s in os.getenv("REDIRECT_ALLOWLIST", "/").split(",") if s.strip()
     ]
+    # 회원 탈퇴 수신: Keycloak user-deletion 확장과 같은 키 ID, AES-256 키(Base64)
+    SANDOL_DELETION_KEY_ID: str = (
+        os.getenv("SANDOL_DELETION_KEY_ID", "").strip() or "v1"
+    )
+    SANDOL_DELETION_KEY: str = os.getenv("SANDOL_DELETION_KEY", "").strip()
+    DELETION_STORE_DIR: str = os.getenv(
+        "DELETION_STORE_DIR", ""
+    ).strip() or os.path.join(SERVICE_DIR, ".cache", "deletions")
+    # 회원 탈퇴 후속 처리: Apple 토큰 폐기용 Sign in with Apple 키(.p8 파일 경로)
+    APPLE_TEAM_ID: str = os.getenv("APPLE_TEAM_ID", "").strip()
+    APPLE_KEY_ID: str = os.getenv("APPLE_KEY_ID", "").strip()
+    APPLE_PRIVATE_KEY_PATH: str = os.getenv("APPLE_PRIVATE_KEY_PATH", "").strip()
+
+    # 앱 밖(카카오·Apple) 연동 해제: 웹훅 서명 검증 대상(aud)
+    # 카카오 계정 상태 변경 웹훅 SET의 aud(대표 REST API 키)
+    KAKAO_REST_API_KEY: str = os.getenv("KAKAO_REST_API_KEY", "").strip()
+    # Apple 서버 알림 JWT의 aud로 허용할 App ID·Services ID(콤마 구분)
+    APPLE_CLIENT_IDS: List[str] = [
+        s.strip() for s in os.getenv("APPLE_CLIENT_IDS", "").split(",") if s.strip()
+    ]
+    # 앱 밖 연동 해제: Keycloak Admin API(서비스 계정, client credentials)
+    KC_ADMIN_URL: str = os.getenv("KC_ADMIN_URL", "http://keycloak:8080/auth").rstrip(
+        "/"
+    )
+    KC_ADMIN_REALM: str = os.getenv("KC_ADMIN_REALM", "Sandori").strip()
+    KC_ADMIN_CLIENT_ID: str = os.getenv("KC_ADMIN_CLIENT_ID", "").strip()
+    KC_ADMIN_CLIENT_SECRET: str = os.getenv("KC_ADMIN_CLIENT_SECRET", "").strip()
+    KC_KAKAO_IDP_ALIAS: str = os.getenv("KC_KAKAO_IDP_ALIAS", "Kakao").strip()
+    KC_APPLE_IDP_ALIAS: str = os.getenv("KC_APPLE_IDP_ALIAS", "apple").strip()
 
     class HttpStatus:
         """Enum: HTTP 상태 코드를 정의한다.

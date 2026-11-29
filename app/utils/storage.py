@@ -56,18 +56,3 @@ def nonce_add_once(key: str, ttl: int) -> bool:
         bool: 처음 기록되면 True, 이미 있으면(재사용) False.
     """
     return bool(_CACHE.add(key, int(time.time()), expire=ttl))
-
-
-def sess_delete_by_chatbot_user_id(chatbot_user_id: str) -> int:
-    deleted = 0
-
-    for state in list(_CACHE):
-        session = _CACHE.get(state)
-        if (
-            isinstance(session, dict)
-            and session.get("chatbot_user_id") == chatbot_user_id
-        ):
-            if _CACHE.delete(state):
-                deleted += 1
-
-    return deleted
