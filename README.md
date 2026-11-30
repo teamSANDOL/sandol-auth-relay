@@ -169,6 +169,8 @@ docker-compose.yml       # 로컬 테스트용
 | `APPLE_TEAM_ID`                | 탈퇴 시 Apple 토큰 폐기: Apple Developer Team ID | `""` (없으면 일시 오류) |
 | `APPLE_KEY_ID`                 | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 키 ID | `""` (없으면 일시 오류) |
 | `APPLE_PRIVATE_KEY_PATH`       | 탈퇴 시 Apple 토큰 폐기: Sign in with Apple 개인키(.p8) 파일 경로 | `""` (없으면 일시 오류) |
+| `HANDOL_BFF_INTERNAL_URL`      | 탈퇴 시 앱 푸시 기기 삭제: handol-bff 내부 기준 주소(root_path 포함, 예: `http://handol-bff:80/bff`) | `""` (비우면 이 단계를 건너뜀) |
+| `HANDOL_BFF_HMAC_SECRET`       | 탈퇴 시 앱 푸시 기기 삭제: 요청 서명 비밀 (handol-bff `RELAY_CLIENT_SECRETS`와 같은 값) | `""` (주소만 있고 비면 일시 오류) |
 | `KAKAO_REST_API_KEY`           | 카카오 계정 상태 변경 웹훅 SET의 `aud`(카카오 IdP 앱의 대표 REST API 키) | `""` (없으면 503) |
 | `APPLE_CLIENT_IDS`             | Apple 서버 알림 JWT의 `aud`로 허용할 App ID·Services ID(콤마 구분) | `""` (없으면 503) |
 | `KC_ADMIN_URL`                 | Keycloak 내부 주소(`/auth` 포함). 루트 compose가 `KC_INTERNAL_URL`로 주입 | `http://keycloak:8080/auth` |
@@ -395,10 +397,11 @@ POST
 
 - **삭제 확인**: Keycloak 확장은 202를 받은 뒤 삭제를 커밋하며, 그 뒤 단계에서 롤백될 수도 있습니다. 그래서 provider 처리 전에 Admin API(`GET /users/{id}`)로 사용자가 실제로 지워졌는지(404) 확인합니다. 아직 있으면 `user_still_exists`로 재시도하고, 받은 지 7일이 지나도 있으면 롤백된 탈퇴로 보고 기록을 지웁니다(WARNING). 조회 실패는 일시 오류입니다. [앱 밖 연동 해제 처리](#앱-밖-연동-해제-처리)의 `KC_ADMIN_*` 서비스 계정을 같이 씁니다.
 - **실행 시점**: 수신 저장 직후 커밋을 기다려 3초 뒤 1차 시도(응답 후 백그라운드), 이후 앱이 떠 있는 동안 매일 01:00(KST)에 `pending` 건을 재시도합니다. 받은 지(`received_at`) 7일이 지나도 일시 오류면 최종 실패로 확정합니다.
-- **대상**: identities 중 `apple`, `kakao`만 처리합니다. 이미 성공했거나 최종 실패한 provider는 다시 부르지 않습니다.
+- **대상**: identities 중 `apple`, `kakao`만 처리합니다. 이미 성공했거나 최종 실패한 provider는 다시 부르지 않습니다. 앱 푸시 기기 삭제(handol-bff)는 연동 계정과 상관없이 탈퇴한 모든 사용자에게 합니다.
 - **동시 처리 방지**: 같은 키는 한 번에 하나만 처리합니다. uvicorn 단일 프로세스를 전제로 한 메모리 잠금입니다.
 - **Apple**: `POST https://appleid.apple.com/auth/revoke` (`client_id`, `client_secret`, `token=refresh_token`, `token_type_hint=refresh_token`). `client_secret`은 ES256 JWT(`kid`=`APPLE_KEY_ID`, `iss`=`APPLE_TEAM_ID`, `aud`=`https://appleid.apple.com`, `sub`=`client_id`, 5분 유효)입니다.
 - **카카오**: `POST https://kapi.kakao.com/v1/user/unlink`, `Authorization: KakaoAK {KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY}`, `target_id_type=user_id`, `target_id=회원번호`.
+- **앱 푸시 기기(handol-bff)**: `DELETE {HANDOL_BFF_INTERNAL_URL}/internal/users/{user_id}`. 헤더 `X-Relay-Timestamp`(epoch 초), `X-Relay-Signature`(`{"aud":"bff","method":"DELETE","sub":user_id,"ts":ts}`를 relay→chatbot 서명과 같은 정규화 JSON으로 만들어 `HANDOL_BFF_HMAC_SECRET`으로 HMAC-SHA256, base64url 패딩 제거). BFF가 그 사용자의 푸시 기기 등록과 알림 동의 이력을 지웁니다(없어도 204). 암호문이 필요 없어 복호화 실패와 상관없이 먼저 처리하고, 결과는 레코드 `providers.handol_bff`에 남깁니다. `HANDOL_BFF_INTERNAL_URL`이 비면 이 단계 자체를 건너뜁니다(handol-bff가 없는 환경).
 - **최종 실패**: 레코드를 남기고 ERROR 로그를 씁니다. 사용자 알림 메일은 아직 없습니다(코드의 TODO).
 - **보존 기한**: 최종 실패 레코드는 지우지 않으며 암호문에 이메일·Apple 토큰이 들어 있습니다. 보존 기한은 아직 정하지 않았습니다(코드의 TODO).
 - **로그**: `apple`·`kakao`가 아닌 provider는 WARNING, 이미 폐기·해제로 보고 성공 처리한 경우(`invalid_grant`, `kakao_-101`)도 WARNING으로 남깁니다.
@@ -408,12 +411,14 @@ POST
 - [ ] `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY`가 Keycloak 카카오 IdP 앱(웹훅 앱과 같은 앱)의 대표 어드민 키인지 확인 (다른 앱 키면 모든 사용자가 `-101`로 성공 처리되어 실제로는 연결이 끊기지 않습니다)
 - [ ] Apple .p8 키 파일을 마운트하고 `APPLE_TEAM_ID`·`APPLE_KEY_ID`·`APPLE_PRIVATE_KEY_PATH` 설정
 - [ ] `DELETION_STORE_DIR`을 볼륨에 연결
+- [ ] handol-bff를 쓰는 환경이면 `HANDOL_BFF_INTERNAL_URL`과 `HANDOL_BFF_HMAC_SECRET`(= handol-bff `RELAY_CLIENT_SECRETS`) 설정. auth-relay 컨테이너에서 그 주소로 handol-bff에 닿는지 확인(게이트웨이 공개 경로 `/bff/internal/`은 404로 막혀 있음). 주소가 틀리거나(예: `/bff` 누락 → 404) 비밀이 다르면(401) 7일 뒤 그 탈퇴 기록 전체가 최종 실패로 남습니다(Apple·카카오가 성공했어도 암호문이 지워지지 않음). 설정 직후 `provider=handol_bff, result=success` 로그를 확인합니다
 - [ ] `account_deletion: final failure` ERROR 로그 모니터링
 
 | Provider | 성공 (이미 폐기·해제 포함) | 최종 실패 (즉시) | 일시 오류 (매일 재시도, 7일 뒤 최종 실패) |
 | --- | --- | --- | --- |
 | Apple | `200`, `invalid_grant` | `refresh_token`·`client_id` 없음 | 네트워크 오류, `invalid_request`·`invalid_client` 등 그 밖의 오류, 429, 5xx, Apple 설정 누락·키 파일 오류 |
 | 카카오 | `200`, `-101`(앱에 연결되지 않은 사용자) | 회원번호 없음, `-2`(잘못된 파라미터), `-103`(휴면·없는 계정) | 네트워크 오류, `-401`(어드민 키 오류) 등 그 밖의 코드, 5xx, `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY` 없음 |
+| handol-bff | `2xx` (기기가 없어도 204) | — | 네트워크 오류, `401`(비밀 불일치·서버 시각 차이 5분 초과), `503`(BFF에 비밀 미설정) 등 그 밖의 응답, `HANDOL_BFF_HMAC_SECRET` 없음 |
 | 공통 | — | `received_at` 없음·형식 오류 (기한을 알 수 없음) | 저장된 암호문 복호화 실패(`SANDOL_DELETION_KEY` 교체·누락), 처리 중 예상 못 한 예외 |
 
 ---

@@ -127,6 +127,14 @@ class Config:
     APPLE_KEY_ID: str = os.getenv("APPLE_KEY_ID", "").strip()
     APPLE_PRIVATE_KEY_PATH: str = os.getenv("APPLE_PRIVATE_KEY_PATH", "").strip()
 
+    # 회원 탈퇴 후속 처리: handol-bff(한돌이 앱 서버)의 푸시 기기 등록 삭제
+    # BFF 내부 기준 주소(root_path 포함, 예: http://handol-bff:80/bff). 비우면 이 단계를 건너뛴다
+    HANDOL_BFF_INTERNAL_URL: str = (
+        os.getenv("HANDOL_BFF_INTERNAL_URL", "").strip().rstrip("/")
+    )
+    # handol-bff의 RELAY_CLIENT_SECRETS와 같은 값
+    HANDOL_BFF_HMAC_SECRET: str = os.getenv("HANDOL_BFF_HMAC_SECRET", "").strip()
+
     # 앱 밖(카카오·Apple) 연동 해제: 웹훅 서명 검증 대상(aud)
     # 카카오 계정 상태 변경 웹훅 SET의 aud(대표 REST API 키)
     KAKAO_REST_API_KEY: str = os.getenv("KAKAO_REST_API_KEY", "").strip()
