@@ -1,0 +1,12 @@
+# 비밀·로컬 파일은 이미지에 넣지 않는다. 설정은 compose의 env_file·volumes로 주입한다
+.env
+.env.*
+!.env.example
+**/*.p8
+app/config/clients.json
+.git
+.venv
+**/__pycache__
+**/.cache
+**/.pytest_cache
+**/.ruff_cache
