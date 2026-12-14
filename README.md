@@ -9,10 +9,10 @@
 
 Auth-Relay 연동 이후의 MSA 인증 전파/JWKS 정책 문서는 `tuk_sandol_team` 레포의 `docs/`를 기준으로 관리합니다.
 
-- `docs/README.md`
-- `docs/auth-chatbot-auth-relay.md`
-- `docs/auth-msa-communication.md`
-- `docs/jwks-common-module-guideline.md`
+- `docs/auth/README.md`
+- `docs/auth/auth-chatbot-auth-relay.md`
+- `docs/auth/auth-msa-communication.md`
+- `docs/auth/jwks-common-module-guideline.md`
 
 ---
 
@@ -142,9 +142,6 @@ docker-compose.yml       # 로컬 테스트용
 - [uv](https://github.com/astral-sh/uv)
 - Keycloak Realm 및 클라이언트 설정
 
-  - 루트 compose에서는 `.env`의 `SERVICE_DOMAIN`이 Keycloak `KC_HOSTNAME`으로 주입됩니다.
-  - 변수명을 `KC_HOSTNAME`으로 두지 않은 이유는 같은 도메인 값을 Keycloak 외 다른 서비스 설정에서도 재사용할 수 있도록 공통 이름으로 관리하기 위해서입니다.
-
   - **Standard Flow Enabled**
   - **Redirect URI**에 Relay 콜백 등록
   - **Client Scopes**에 `offline_access` 추가
@@ -173,7 +170,7 @@ docker-compose.yml       # 로컬 테스트용
 | `HANDOL_BFF_HMAC_SECRET`       | 탈퇴 시 앱 푸시 기기 삭제: 요청 서명 비밀 (handol-bff `RELAY_CLIENT_SECRETS`와 같은 값) | `""` (주소만 있고 비면 일시 오류) |
 | `KAKAO_REST_API_KEY`           | 카카오 계정 상태 변경 웹훅 SET의 `aud`(카카오 IdP 앱의 대표 REST API 키) | `""` (없으면 503) |
 | `APPLE_CLIENT_IDS`             | Apple 서버 알림 JWT의 `aud`로 허용할 App ID·Services ID(콤마 구분) | `""` (없으면 503) |
-| `KC_ADMIN_URL`                 | Keycloak 내부 주소(`/auth` 포함). 루트 compose가 `KC_INTERNAL_URL`로 주입 | `http://keycloak:8080/auth` |
+| `KC_ADMIN_URL`                 | Keycloak 내부 주소(`/auth` 포함). sandol-auth compose가 `http://keycloak:8080/auth`로 고정 | `http://keycloak:8080/auth` |
 | `KC_ADMIN_REALM`               | 사용자를 처리할 realm                    | `Sandori`                       |
 | `KC_ADMIN_CLIENT_ID`           | Admin API용 서비스 계정 클라이언트 ID      | `""` (없으면 일시 오류)          |
 | `KC_ADMIN_CLIENT_SECRET`       | 위 클라이언트 시크릿                       | `""` (없으면 일시 오류)          |
@@ -440,7 +437,7 @@ POST
 
 운영 체크리스트
 
-- [ ] Keycloak `Sandori` realm의 기존 `auth-relay` 클라이언트를 씁니다(없으면 confidential 클라이언트를 만들고 Client authentication·Service accounts roles를 켭니다). Service account roles에 `realm-management`의 `view-users`(조회·연동·자격 증명 목록), `manage-users`(삭제·연동 해제·로그아웃·속성 변경)만 부여하고 `KC_ADMIN_CLIENT_ID`·`KC_ADMIN_CLIENT_SECRET`에 넣습니다.
+- [ ] Keycloak realm(`KC_ADMIN_REALM`)의 기존 `auth-relay` 클라이언트를 씁니다(없으면 confidential 클라이언트를 만들고 Client authentication·Service accounts roles를 켭니다). Service account roles에 `realm-management`의 `view-users`(조회·연동·자격 증명 목록), `manage-users`(삭제·연동 해제·로그아웃·속성 변경)만 부여하고 `KC_ADMIN_CLIENT_ID`·`KC_ADMIN_CLIENT_SECRET`에 넣습니다.
 - [ ] Realm settings → User profile에 `email_deliverable` 속성을 추가(관리자만 보기·수정)하거나 Unmanaged attributes를 "Admin can edit"로 둡니다. 안 하면 Keycloak이 속성을 버려 `attribute_not_saved`로 재시도 후 최종 실패합니다.
 - [ ] IdP alias가 `Kakao`·`apple`과 다르면 `KC_KAKAO_IDP_ALIAS`·`KC_APPLE_IDP_ALIAS`를 맞춥니다(대소문자 구분).
 - [ ] 카카오 개발자 콘솔(Keycloak 카카오 IdP 앱): [앱] > [웹훅] > [연결 해제 웹훅]에 `https://<도메인>/relay/webhooks/kakao/unlink`, [카카오 로그인] > [계정 상태 변경 웹훅]에 `https://<도메인>/relay/webhooks/kakao/account-status`를 등록하고, 같은 앱의 대표 REST API 키를 `KAKAO_REST_API_KEY`에 넣습니다. `account-purged`(RISC)는 [카카오계정 상태 변경 내역] 동의항목 권한이 있어야 옵니다.

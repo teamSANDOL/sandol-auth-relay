@@ -118,7 +118,6 @@ async def login_init(lit: str):
         client_key,
     )
 
-    # state/nonce/PKCE
     state = secrets.token_urlsafe(24)
     nonce = secrets.token_urlsafe(24)
     code_verifier = gen_code_verifier()
@@ -136,7 +135,6 @@ async def login_init(lit: str):
         client_key,
     )
 
-    # 세션 저장(메모리)
     sess_set(
         state,
         {
@@ -179,7 +177,6 @@ async def oidc_callback(code: str, state: str):
     cfg = resolve_client(sess["client_key"])
     kc = cfg.build_kc()
 
-    # code → token (PKCE)
     try:
         token = kc.token(
             grant_type="authorization_code",
@@ -221,14 +218,13 @@ async def oidc_callback(code: str, state: str):
         )
         raise HTTPException(Config.HttpStatus.BAD_GATEWAY, "no_offline_refresh_token")
 
-    # 2) 챗봇 서버 콜백으로 '오프라인 토큰' 전달
     payload = {
         "issuer": cfg.issuer,
-        "aud": cfg.client_id,  # 이 토큰의 클라이언트 (챗봇)
+        "aud": cfg.client_id,
         "chatbot_user_id": sess["chatbot_user_id"],
         "client_key": sess["client_key"],
-        "relay_access_token": token["access_token"],  # 즉시 사용 가능
-        "offline_refresh_token": token["refresh_token"],  # ← 핵심: 챗봇 보관/갱신용
+        "relay_access_token": token["access_token"],
+        "offline_refresh_token": token["refresh_token"],
         "expires_in": token.get("expires_in"),
         "refresh_expires_in": token.get("refresh_expires_in"),
         "ts": int(time.time()),

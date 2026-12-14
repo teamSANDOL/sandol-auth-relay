@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(run_daily_retry(retry_pending_events)),
     ]
 
-    yield  # FastAPI가 실행 중인 동안 유지됨
+    yield
 
     for task in retry_tasks:
         task.cancel()
@@ -44,7 +44,6 @@ async def lifespan(app: FastAPI):
     logger.info("🛑 서비스 종료:")
 
 
-# lifespan 적용
 app = FastAPI(title="Auth Relay", lifespan=lifespan, root_path="/relay")
 app.include_router(auth_relay_router)
 app.include_router(account_deletion_router)
@@ -67,12 +66,11 @@ async def health_check():
 @app.exception_handler(Exception)
 async def http_exception_handler(request: Request, exc: Exception):
     """HTTPException 핸들러입니다."""
-    # 예외 처리 시 로그 남기기
     logger.error(
         "Exception occurred: %s\n%s"
         % (exc, "".join(traceback.format_tb(exc.__traceback__)))
     )
-    raise exc  # 기본 예외 처리로 전달
+    raise exc
 
 
 if __name__ == "__main__":

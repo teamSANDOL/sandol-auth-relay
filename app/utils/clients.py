@@ -13,7 +13,7 @@ from keycloak import KeycloakOpenID
 from app.config import Config, logger
 from app.utils.url_validation import normalize_absolute_url
 
-client_registry: ClientRegistry | None = None  # 모듈 상단
+client_registry: ClientRegistry | None = None
 
 
 def _derive_from_issuer(issuer: str) -> Tuple[str, str]:
