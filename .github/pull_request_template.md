@@ -1,0 +1,1 @@
+- [ ] 여러 서비스에 걸친 인증 흐름이 바뀌면 [인증 변경 절차](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/auth/README.md#인증-변경-절차)대로 sandol-auth 문서 PR을 링크하고 병합 순서를 적었습니다. (해당 없으면 "해당 없음")
