@@ -34,8 +34,10 @@ curl http://127.0.0.1:5600/health
 실제 로그인까지 확인하려면 접속할 수 있는 Keycloak이 필요합니다. 다음을 바꾸고 다시 실행합니다.
 
 1. `.env`: `BASE_URL=http://127.0.0.1:5600/relay`로 바꾸고, Keycloak client의 secret을 `SANDOL_KAKAO_BOT__SECRETS=<값>`으로 추가합니다.
-2. `clients.json`: 쓸 client만 남기고 `client_secret` 줄을 지웁니다. `issuer`는 `<Keycloak 주소>/realms/<realm>`, `redirect_uri`는 `http://127.0.0.1:5600/relay/oidc/callback`으로 바꿉니다. `server_url`은 지우거나 `<Keycloak 주소>/`로 바꾸고, `callback_url_allowlist`에는 결과를 받을 주소를 넣습니다.
+2. `clients.json`: 쓸 client만 남기고 `server_url`, `realm`, `client_secret` 줄을 지웁니다. `client_id`는 Keycloak의 client ID로, `issuer`는 `<Keycloak 주소>/realms/<realm>`, `redirect_uri`는 `http://127.0.0.1:5600/relay/oidc/callback`으로 바꿉니다. `callback_url_allowlist`에는 결과를 받을 주소를 넣습니다.
 3. Keycloak client의 Redirect URI에 위 `redirect_uri`를 등록합니다.
+
+로컬에는 로그인 완료 화면(`/login-complete/`)이 없어, 로그인에 성공해도 마지막 화면은 404입니다.
 
 각 값의 뜻은 [설정](docs/operations.md#설정)에 있습니다.
 
