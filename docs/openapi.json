@@ -1,0 +1,386 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Auth Relay",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/issue_login_link": {
+      "post": {
+        "tags": [
+          "auth-relay"
+        ],
+        "summary": "Issue Login Link",
+        "description": "로그인 링크(LIT)를 발급한다.\n\nArgs:\n    body (IssueLinkReq): 로그인 링크 발급 요청 본문.\n    request (Request): 서명 검증용 원본 요청.\n\nReturns:\n    IssueLinkRes: 생성된 로그인 링크와 만료 시간 정보.\n\nRaises:\n    HTTPException: 서명 검증 실패(enforce, 401) 또는 redirect_after가 허용되지 않는 경우.\n\nHTTP Response:\n    200 OK: 로그인 링크 발급 성공 응답을 반환한다.",
+        "operationId": "issue_login_link_issue_login_link_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueLinkReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueLinkRes"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/login/{lit}": {
+      "get": {
+        "tags": [
+          "auth-relay"
+        ],
+        "summary": "Login Init",
+        "description": "인가 플로우를 시작해 인가 URL로 리다이렉트한다.\n\nArgs:\n    lit (str): 로그인 링크 토큰(LIT) 값.\n\nReturns:\n    RedirectResponse: Keycloak 인가 URL로 리다이렉트한다.\n\nRaises:\n    HTTPException: LIT에 필수 클레임이 없거나 유효하지 않을 때.\n\nHTTP Response:\n    302 Found: Keycloak 인가 URL로 리다이렉트한다.",
+        "operationId": "login_init_login__lit__get",
+        "parameters": [
+          {
+            "name": "lit",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Lit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/oidc/callback": {
+      "get": {
+        "tags": [
+          "auth-relay"
+        ],
+        "summary": "Oidc Callback",
+        "description": "Keycloak 콜백을 처리해 토큰 교환과 최종 리다이렉트를 수행한다.\n\nArgs:\n    code (str): Authorization Code.\n    state (str): CSRF 방지 state 값.\n\nReturns:\n    RedirectResponse | JSONResponse: 성공 시 최종 리다이렉트, 실패 시 에러 JSON.\n\nRaises:\n    HTTPException: state가 유효하지 않거나 토큰 교환이 실패할 때.\n\nHTTP Response:\n    302 Found: redirect_after 또는 기본 경로로 리다이렉트한다.\n    502 Bad Gateway: 챗봇 서버 콜백 실패 시 JSON 에러를 반환한다.",
+        "operationId": "oidc_callback_oidc_callback_get",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Code"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/internal/account-deletions": {
+      "post": {
+        "tags": [
+          "internal"
+        ],
+        "summary": "Receive Account Deletion",
+        "description": "Keycloak이 보낸 탈퇴 정보를 검증해 저장하고 202로 응답한다.\n\n후속 처리(1차 시도)는 응답을 보낸 뒤 백그라운드에서 한다. Keycloak은 5초 안에\n202를 받아야 삭제를 진행하므로 응답을 늦추지 않는다.",
+        "operationId": "receive_account_deletion_internal_account_deletions_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/kakao/unlink": {
+      "get": {
+        "tags": [
+          "webhook"
+        ],
+        "summary": "Kakao Unlink Webhook",
+        "operationId": "kakao_unlink_webhook_webhooks_kakao_unlink_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "webhook"
+        ],
+        "summary": "Kakao Unlink Webhook",
+        "operationId": "kakao_unlink_webhook_webhooks_kakao_unlink_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/kakao/account-status": {
+      "post": {
+        "tags": [
+          "webhook"
+        ],
+        "summary": "Kakao Account Status Webhook",
+        "description": "카카오 계정 상태 변경 웹훅(SET). 성공은 본문 없는 202, 검증 실패는 400(RFC 8935).",
+        "operationId": "kakao_account_status_webhook_webhooks_kakao_account_status_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/apple/notifications": {
+      "post": {
+        "tags": [
+          "webhook"
+        ],
+        "summary": "Apple Notifications Webhook",
+        "description": "Sign in with Apple 서버 알림. 본문은 {\"payload\": \"<JWT>\"}이다.",
+        "operationId": "apple_notifications_webhook_webhooks_apple_notifications_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/": {
+      "get": {
+        "summary": "Root",
+        "description": "루트 엔드포인트입니다.",
+        "operationId": "root__get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "summary": "Health Check",
+        "description": "헬스 체크 엔드포인트입니다.",
+        "operationId": "health_check_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "IssueLinkReq": {
+        "properties": {
+          "chatbot_user_id": {
+            "type": "string",
+            "title": "Chatbot User Id"
+          },
+          "callback_url": {
+            "type": "string",
+            "maxLength": 2083,
+            "minLength": 1,
+            "format": "uri",
+            "title": "Callback Url"
+          },
+          "client_key": {
+            "type": "string",
+            "title": "Client Key"
+          },
+          "redirect_after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Redirect After"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chatbot_user_id",
+          "callback_url",
+          "client_key"
+        ],
+        "title": "IssueLinkReq",
+        "description": "로그인 링크 발급 요청 스키마를 정의한다.\n\nAttributes:\n    chatbot_user_id (str): 챗봇 내부 사용자 ID.\n    callback_url (HttpUrl): 챗봇 서버 콜백 URL(서버 간 POST 수신).\n    client_key (str): relay에 등록된 클라이언트 키.\n    redirect_after (Optional[str]): 로그인 완료 후 사용자 브라우저 최종 리다이렉트 목적지."
+      },
+      "IssueLinkRes": {
+        "properties": {
+          "login_link": {
+            "type": "string",
+            "title": "Login Link"
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In"
+          }
+        },
+        "type": "object",
+        "required": [
+          "login_link",
+          "expires_in"
+        ],
+        "title": "IssueLinkRes",
+        "description": "로그인 링크 발급 응답 스키마를 정의한다.\n\nAttributes:\n    login_link (str): 사용자 브라우저가 열어야 할 로그인 시작 URL.\n    expires_in (int): 링크 만료까지 남은 시간(초)."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      }
+    }
+  }
+}
