@@ -20,6 +20,8 @@
 
 kakao-bot의 `RELAY_CLIENT_SECRETS`는 relay의 `<CLIENT>__SECRETS`와 다른 값입니다.
 
+예시 파일의 realm `Sandori`는 옛 값입니다. 운영에서는 `KC_ADMIN_REALM`과 `clients.json`의 `issuer`·`realm`에 [운영 값](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/auth/README.md#issuer)을 넣습니다.
+
 ### 비우면 생기는 일
 
 | 환경변수 | 결과 |
