@@ -1,13 +1,18 @@
 # API
 
-요청·응답 스키마의 원본은 [openapi.json](openapi.json)입니다. 이 문서는 명세에 담기지 않는 사용 상황과 계약을 설명합니다. 처리 순서는 [architecture.md](architecture.md)에 있습니다.
+[openapi.json](openapi.json)은 코드에서 뽑은 명세입니다. 경로, 경로·쿼리 파라미터, `/issue_login_link`의 요청·응답 본문은 명세를 봅니다. 다음은 아직 명세에 없거나 실제와 다르므로 이 문서를 따릅니다.
+
+- 성공 상태 코드: 명세는 모두 `200`이지만 `/login/{lit}`과 `/oidc/callback`은 `302`, 탈퇴 정보 수신과 카카오 계정 상태는 `202`입니다.
+- 서명 헤더, 오류 응답, 탈퇴 정보와 웹훅의 본문, 챗봇 콜백
+
+처리 순서는 [architecture.md](architecture.md)에 있습니다.
 
 경로는 relay 기준입니다. 게이트웨이를 거치면 앞에 `/relay`가 붙습니다.
 
 | API | 부르는 쪽 | 쓰는 상황 |
 | --- | --- | --- |
 | `POST /issue_login_link` | 챗봇 서버 | 사용자에게 보낼 로그인 링크가 필요할 때 |
-| `GET /login/{lit}` | 사용자 브라우저 | 로그인 링크를 열 때 |
+| `GET /login/{lit}` | 사용자 브라우저 | 로그인 링크를 열 때. `lit`은 로그인 요청 값을 담은 서명 토큰입니다 |
 | `GET /oidc/callback` | Keycloak(브라우저 경유) | 로그인을 마쳤을 때 |
 | `POST /internal/account-deletions` | Keycloak 확장 | 계정을 삭제하기 직전 |
 | `GET/POST /webhooks/kakao/unlink` | 카카오 | 카카오에서 연결을 끊었을 때 |
@@ -78,13 +83,13 @@ POST
 받는 쪽은 다음을 모두 확인합니다.
 
 1. 서명이 맞는지(상수 시간 비교)
-2. `ts`가 허용 시간 안인지
+2. `ts`가 허용 시간 안인지. 허용 시간은 받는 쪽이 정합니다(kakao-bot 기본 300초)
 3. `nonce`를 처음 받는지
 4. `issuer`, `aud`, `client_key`가 자기 설정과 같은지
 
 성공하면 `CHATBOT_CALLBACK_TIMEOUT_SECONDS`(기본 8초) 안에 2xx로 응답합니다. relay는 다시 보내지 않고, 리다이렉트를 따라가지 않습니다. 실패하면 사용자는 로그인 링크를 다시 열어야 합니다. 링크가 만료됐으면 새로 받습니다.
 
-토큰의 저장과 갱신은 받는 쪽이 맡습니다. 갱신 응답에 새 refresh token이 있으면 저장한 값을 바꾸고, `invalid_grant`가 오면 다시 로그인하게 합니다.
+토큰의 저장과 갱신은 받는 쪽이 맡습니다. 갱신 응답에 새 refresh token이 있으면 저장한 값을 바꾸고, `invalid_grant`가 오면 다시 로그인하게 합니다. Keycloak의 Offline Session Idle 기간 안에 한 번도 갱신하지 않으면 토큰을 쓸 수 없게 됩니다.
 
 ## 로그인 오류 코드
 
@@ -125,6 +130,7 @@ POST
 | `event_id`, `realm`, `user_id` | 필수 문자열 |
 | `occurred_at` | 필수. 시간대가 있는 ISO 8601. 받는 시각 기준 5분 전부터 1분 뒤까지 |
 | `identities` | 연동 계정 목록. 항목의 `provider`, `provider_user_id`, `refresh_token`, `client_id`를 씁니다 |
+| `email` | 들어 있지만 relay는 쓰지 않습니다 |
 
 | 상황 | 응답 |
 | --- | --- |
@@ -147,7 +153,7 @@ POST
 
 ### 카카오 계정 상태 `POST /webhooks/kakao/account-status`
 
-- 본문: SET(JWT) 문자열, 64KiB 이하
+- 본문: SET(Security Event Token, 계정 상태 변경을 알리는 서명된 JWT) 문자열, 64KiB 이하
 - 인증: 헤더 `typ=secevent+jwt`, 카카오 공개키의 RS256 서명, `iss`, `aud`(`KAKAO_REST_API_KEY`). `KAKAO_BOT_APP_ID`를 설정하면 `app_id`도 확인합니다.
 - 처리하는 이벤트: `user-unlinked`, `account-purged`. 그 밖의 이벤트는 `202`만 응답합니다.
 

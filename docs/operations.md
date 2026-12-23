@@ -13,7 +13,7 @@
 | `RELAY_TO_CHATBOT_HMAC_SECRET` | 콜백을 받는 서비스의 검증 비밀(kakao-bot은 `RELAY_CLIENT_SECRETS`) |
 | `<CLIENT>__ISSUE_LINK_SECRET` | 호출하는 서비스의 요청 서명 비밀(kakao-bot은 `RELAY_ISSUE_LINK_SECRET`) |
 | `<CLIENT>__SECRETS` | Keycloak client의 secret |
-| `SANDOL_DELETION_KEY_ID`, `SANDOL_DELETION_KEY` | Keycloak 컨테이너의 같은 이름 값. 바꾸기 전에 [키 교체 조건](architecture.md#탈퇴-후속-처리)을 봅니다 |
+| `SANDOL_DELETION_KEY_ID`, `SANDOL_DELETION_KEY` | Keycloak 컨테이너의 같은 이름 값. 키는 32바이트를 표준 Base64로 적습니다(`openssl rand -base64 32`). 바꾸기 전에 [키 교체 조건](architecture.md#탈퇴-후속-처리)을 봅니다 |
 | `KAKAO_WEBHOOK_PRIMARY_ADMIN_KEY` | Keycloak 카카오 IdP가 쓰는 카카오 앱의 대표 어드민 키 |
 | `KC_ADMIN_REALM` | 사용자가 있는 Keycloak realm |
 | `HANDOL_BFF_HMAC_SECRET` | handol-bff의 `RELAY_CLIENT_SECRETS` |
@@ -24,7 +24,7 @@ kakao-bot의 `RELAY_CLIENT_SECRETS`는 relay의 `<CLIENT>__SECRETS`와 다른 �
 
 | 환경변수 | 결과 |
 | --- | --- |
-| `JWT_SECRET`, `RELAY_TO_CHATBOT_HMAC_SECRET` | 운영에서는 반드시 직접 설정합니다. 코드의 기본값은 개발용입니다 |
+| `JWT_SECRET`, `RELAY_TO_CHATBOT_HMAC_SECRET` | 운영에서는 반드시 비어 있지 않은 값을 직접 설정합니다. 예시와 코드의 기본값은 개발용입니다 |
 | `<CLIENT>__SECRETS` | `clients.json`에도 `client_secret`이 없으면 시작에 실패합니다 |
 | `<CLIENT>__ISSUE_LINK_SECRET` | `enforce`에서 그 client의 로그인 링크 요청이 `401` |
 | `SANDOL_DELETION_KEY` | 탈퇴 정보 수신이 `503`. Keycloak에서 탈퇴가 되지 않습니다 |
@@ -64,7 +64,7 @@ kakao-bot의 `RELAY_CLIENT_SECRETS`는 relay의 `<CLIENT>__SECRETS`와 다른 �
 
 | 필드 | 내용 |
 | --- | --- |
-| `issuer`, `client_id`, `redirect_uri` | 필수. `redirect_uri`는 `<BASE_URL>/oidc/callback` |
+| `issuer`, `client_id`, `redirect_uri` | 필수. `issuer`는 `<Keycloak 주소>/realms/<realm>`, `redirect_uri`는 `<BASE_URL>/oidc/callback` |
 | `server_url`, `realm` | 생략하면 `issuer`에서 구합니다 |
 | `callback_url_allowlist` | 필수. 전체 URL 목록 |
 | `redirect_after_allowlist` | 허용할 상대 경로의 앞부분. 비우면 `redirect_after`를 모두 거부합니다 |
@@ -77,7 +77,7 @@ kakao-bot의 `RELAY_CLIENT_SECRETS`는 relay의 `<CLIENT>__SECRETS`와 다른 �
 
 | 값 | 환경변수 |
 | --- | --- |
-| Keycloak client secret | `<CLIENT>__SECRETS` |
+| Keycloak client secret | `<CLIENT>__SECRETS`. 없으면 client_key를 그대로 쓴 `<client_key>__secrets`를 읽습니다 |
 | 요청 서명 비밀 | `<CLIENT>__ISSUE_LINK_SECRET` |
 
 `clients.json`에 `client_secret`이나 `issue_link_secret`이 있으면 그 값이 우선합니다. 예시 파일의 `client_secret` 자리표시자는 지워야 환경변수를 읽습니다.

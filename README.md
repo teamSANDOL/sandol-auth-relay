@@ -29,7 +29,15 @@ uv run --env-file .env uvicorn main:app --reload --port 5600
 curl http://127.0.0.1:5600/health
 ```
 
-`.env`는 자동으로 읽히지 않으므로 `--env-file`을 붙입니다. 예시 설정으로도 서버는 뜨고 로그인 링크도 발급됩니다. 실제 로그인까지 확인하려면 접속할 수 있는 Keycloak과 [설정](docs/operations.md#설정)이 필요합니다.
+`.env`는 자동으로 읽히지 않으므로 `--env-file`을 붙입니다. 예시 설정으로도 서버는 뜨고 로그인 링크도 발급됩니다.
+
+실제 로그인까지 확인하려면 접속할 수 있는 Keycloak이 필요합니다. 다음을 바꾸고 다시 실행합니다.
+
+1. `.env`: `BASE_URL=http://127.0.0.1:5600/relay`로 바꾸고, Keycloak client의 secret을 `SANDOL_KAKAO_BOT__SECRETS=<값>`으로 추가합니다.
+2. `clients.json`: 쓸 client만 남기고 `client_secret` 줄을 지웁니다. `issuer`는 `<Keycloak 주소>/realms/<realm>`, `redirect_uri`는 `http://127.0.0.1:5600/relay/oidc/callback`으로 바꿉니다. `server_url`은 지우거나 `<Keycloak 주소>/`로 바꾸고, `callback_url_allowlist`에는 결과를 받을 주소를 넣습니다.
+3. Keycloak client의 Redirect URI에 위 `redirect_uri`를 등록합니다.
+
+각 값의 뜻은 [설정](docs/operations.md#설정)에 있습니다.
 
 배포 구성은 [sandol-auth의 배포 문서](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/operations/deploy.md)를 봅니다.
 
@@ -48,7 +56,7 @@ uv run ruff format --check .
 | 문서 | 내용 |
 | --- | --- |
 | [docs/api.md](docs/api.md) | 연동 방법, 오류 코드, 새 client 추가, API 합의 방법 |
-| [docs/openapi.json](docs/openapi.json) | 요청·응답 스키마 |
+| [docs/openapi.json](docs/openapi.json) | 코드에서 뽑은 API 명세 |
 | [docs/architecture.md](docs/architecture.md) | 내부 구성과 처리 흐름 |
 | [docs/operations.md](docs/operations.md) | 설정과 운영 확인 목록 |
 | [sandol-auth: 인증 흐름](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/auth/flows.md) | 여러 서비스에 걸친 전체 인증 흐름 |
