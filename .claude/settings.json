@@ -1,5 +1,14 @@
 {
   "permissions": {
     "deny": ["Edit(/AGENTS.md)", "Edit(/CLAUDE.md)"]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/auth-rules.sh\"", "timeout": 10 }
+        ]
+      }
+    ]
   }
 }
