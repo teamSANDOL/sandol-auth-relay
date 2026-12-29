@@ -7,7 +7,8 @@
 | 작업 | 문서 |
 | --- | --- |
 | API 연동, 명세 변경 | `docs/api.md`, `docs/openapi.json` |
-| 내부 동작 | `docs/architecture.md` |
+| 폴더 구성, 내부 동작 | `docs/architecture.md` |
+| 코드 작성 | `docs/conventions.md` |
 | 설정, 운영 | `docs/operations.md` |
 | 여러 서비스에 걸친 인증 흐름 | 아래 인증 정본 |
 

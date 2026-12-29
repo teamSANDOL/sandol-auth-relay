@@ -60,8 +60,9 @@ uv run ruff format --check .
 | --- | --- |
 | [docs/api.md](docs/api.md) | 연동 방법, 오류 코드, 새 client 추가, API 합의 방법 |
 | [docs/openapi.json](docs/openapi.json) | 코드에서 뽑은 API 명세 |
-| [docs/architecture.md](docs/architecture.md) | 내부 구성과 처리 흐름 |
+| [docs/architecture.md](docs/architecture.md) | 폴더 구성과 처리 흐름 |
 | [docs/operations.md](docs/operations.md) | 설정과 운영 확인 목록 |
+| [docs/conventions.md](docs/conventions.md) | 새 코드를 둘 곳, 코드 규칙, 정해지지 않은 것 |
 | [sandol-auth: 인증 흐름](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/auth/flows.md) | 여러 서비스에 걸친 전체 인증 흐름 |
 | [sandol-auth: 책임과 접속 경로](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/auth/README.md) | 구성 요소별 책임과 접속 경로 |
 

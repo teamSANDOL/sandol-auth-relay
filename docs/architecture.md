@@ -2,6 +2,29 @@
 
 여러 서비스에 걸친 전체 인증 흐름은 [sandol-auth 문서](https://github.com/teamSANDOL/sandol-auth/blob/main/docs/auth/flows.md)를 봅니다. API 계약은 [api.md](api.md)에 있습니다.
 
+## 폴더 구성
+
+```text
+main.py          앱을 만들고 라우터와 재시도 작업을 등록
+app/config/      환경 변수, client 목록(clients.json), 로거
+app/routers/     HTTP 요청을 받고 응답하는 곳
+app/schemas/     요청 본문의 형식(Pydantic)
+app/utils/       그 밖의 모든 처리. 로그인, 탈퇴, 연동 해제의 핵심 기능도 여기에 있음
+tests/           app과 같은 모양(tests/routers, tests/utils)
+docs/            이 문서들과 API 명세
+```
+
+`app/utils/`의 파일은 하는 일에 따라 다음과 같이 나뉩니다.
+
+| 묶음 | 파일 |
+| --- | --- |
+| 챗봇 로그인 | `clients`, `client_resolver`, `request_signing`, `oidc_helpers`, `security`, `redirects`, `url_validation`, `kc_client` |
+| 회원 탈퇴 | `account_deletion`, `account_deletion_followup` |
+| 앱 밖 연동 해제 | `kakao_webhook`, `idp_events` |
+| 함께 쓰는 것 | `storage`(로그인 세션 저장), `kc_admin`(Keycloak Admin API) |
+
+새 코드를 둘 곳과 이름 규칙은 [conventions.md](conventions.md)에 있습니다.
+
 ## 내부 구성
 
 `main.py`가 라우터 세 개를 등록하고, 시작할 때 client 설정을 검증하고, 매일 재시도 작업 두 개를 띄웁니다.
